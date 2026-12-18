@@ -278,6 +278,7 @@ const BTBar = (function () {
     last = h;
     const was = document.activeElement && top.contains(document.activeElement) ? document.activeElement.dataset.k : null;
     top.innerHTML = h;
+    if (window.themeButton) top.append(window.themeButton);   // theme.js's button
     if (was) { const el = top.querySelector(`[data-k="${CSS.escape(was)}"]`); if (el && !el.disabled) el.focus(); }
   }
   function closeAll() { if (open) { open = null; render(); } }
