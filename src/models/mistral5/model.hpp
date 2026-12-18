@@ -106,6 +106,7 @@ public:
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
+    const void* head_copy() const { return head_copy_; }   ///< the verify head's 2-bit copy (head_screen)
     const Mx8& head() const { return head_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
@@ -181,6 +182,7 @@ private:
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
+    void* head_copy_ = nullptr;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;

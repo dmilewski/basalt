@@ -137,6 +137,7 @@ struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *logits = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
+    void* screen = nullptr;
 };
 
 template <class A>
@@ -150,6 +151,7 @@ void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
     o.logits = f((int64_t) rows * g.n_vocab);
     o.h_last = f((rows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 2 * rows);
+    o.screen = a(head_screen_scratch_bytes(g.n_embd));
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -427,7 +429,7 @@ bool Session::init(std::string& err) {
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
-    logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
+    logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick, screen_ = o.screen;
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";

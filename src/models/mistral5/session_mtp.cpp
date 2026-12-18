@@ -159,12 +159,16 @@ void Session::draft_chain(int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
-        // the shared expert (as a window's blocks)
+        // the routed experts read the block's input before its mixer: the CPU's share handed off first, the card's beside the
+        // attention and the shared expert
+        const int32_t* ids = moe_route(w, mt.moe, w.xr, 1, true);
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        {
+            const bk::PdlScope pdl(true, true);
+            decode_own(w, mt.moe, 1, ids);
+        }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -172,7 +176,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, false, w.routed);
+        moe_finish(w, mt.moe, 1, true, w.routed);
         bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)

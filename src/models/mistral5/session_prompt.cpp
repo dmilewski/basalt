@@ -68,7 +68,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, false, bi);
             }
         }
         prompt_->hold(false);

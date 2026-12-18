@@ -373,6 +373,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
         return fail(err);
+    if (!(head_copy_ = device_buf(head_screen_bytes((int) V, (int) E)))) return fail("out of device memory for the head's 2-bit copy");
+    weight_bytes_ += head_screen_bytes((int) V, (int) E);
 
     const GdpShape& gs = g.gdp;
     int n_gdp = 0, n_sdsa = 0;
@@ -636,6 +638,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+    }
+    try {   // the verify head's copy, from the head on the card
+        head_screen_build(head_.w, (int) head_.rows, (int) head_.K, output_norm_, head_copy_, nullptr);
+    } catch (const std::exception& e) {
+        return {model::Status::Error, e.what()};
     }
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);

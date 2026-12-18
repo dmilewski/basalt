@@ -308,6 +308,23 @@ int sdsa_pass_rows(int limit, void* stream);
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream);
 
+// ---- the head in two stages (head_screen.cu)
+
+constexpr int kHeadScreenRows = 8;         ///< rows of a call
+constexpr int kHeadScreenCap = 8192;       ///< tokens of a row the MXFP8 head computes at most
+constexpr float kHeadScreenMinP = 0.005f;  ///< a sampler's min_p must be at least this
+
+/// The head's 2-bit copy (`bytes` of it, made at load from the MXFP8 rows and the final norm's weights): codes with a scale
+/// and a base a 64 values, 128 dimensions in int8 beside them.
+size_t head_screen_bytes(int V, int K);
+size_t head_screen_scratch_bytes(int K);
+void head_screen_build(const uint8_t* w, int V, int K, const float* norm, void* copy, void* stream);
+/// logits [rows][V] of the q8_1 rows xq: every token's score from the copy, then the bits of native_mxfp8_mmvq for the
+/// tokens within ln(1 / kHeadScreenMinP) and 8 deviations of the copy's error of the row's best. The scratch begins with
+/// each row's count of those tokens (int32): past kHeadScreenCap (or 0) the row needs the whole MXFP8 head.
+void head_screen(const uint8_t* w, const void* copy, int V, int K, const void* xq, int rows, float* logits, void* scratch,
+                 void* stream);
+
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).

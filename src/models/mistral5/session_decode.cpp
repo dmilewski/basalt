@@ -13,6 +13,20 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+namespace {
+
+// The draws that read no token under the sampler's min_p threshold: greedy ones, and those with min_p and nothing before it
+// in the chain that looks at the rest of the row.
+bool reads_top_only(const bk::SamplerParams* s, int history_len) {
+    if (!s) return true;
+    if (history_len > 0 || s->logit_bias || s->allow_mask || s->top_ids || s->n_drawn > 0) return false;
+    if (s->greedy || s->temperature <= 0.f) return true;
+    return s->min_p >= kHeadScreenMinP && s->top_p >= 1.f && s->top_a <= 0.f && s->tfs_z <= 0.f && s->typical_p <= 0.f &&
+           s->xtc_prob <= 0.f;
+}
+
+}  // namespace
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
@@ -29,14 +43,22 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err)) return {model::Status::Error, "mistral5: " + err};
+        const bool screen = head > 0 && head <= kHeadScreenRows && !r.logits && !draws_.bias_on() &&
+                            reads_top_only(r.sampling, r.history ? r.history_len : 0);
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, screen)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
+        head_row0_ = n - head;
+        screened_ = screen;
         if (!want) continue;
+        if (screen) cudaMemcpyAsync(pick_h_ + kRows, screen_, (size_t) head * 4, cudaMemcpyDeviceToHost, stream_);
         bool compact = false;
         const int32_t* p = draw(r, t0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
-        if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
+        const bool wide = screen && std::any_of(pick_h_ + kRows, pick_h_ + kRows + head,
+                                                [](int32_t c) { return c < 1 || c > kHeadScreenCap; });
+        if (wide) full_head();   // too many tokens near the top
+        if (wide || (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; }))) {
             p = draw(r, t0, head, stream_, err, nullptr);
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
@@ -63,6 +85,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
     int32_t t = 0;
+    full_head();
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
@@ -72,6 +95,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
+    full_head();
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
@@ -81,6 +105,8 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    full_head();
+    cudaStreamSynchronize(stream_);
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
