@@ -221,11 +221,6 @@ private:
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
     void destroy_batch_graphs();
-    void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
-    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
-    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
-    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
-    void run_part(int k, cudaStream_t s);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -323,8 +318,25 @@ private:
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
-    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
-    bool graphs_ = true;
+
+    // graph capture: the solo draft's body as one captured graph per session (--exp dflash2_graph, default on;
+    // =0 runs the stock direct path).  The block's anchor and positions travel through h_meta_ (pinned; the
+    // captured memcpy node re-reads them at every replay) and pos3 (tok_ + 1, the device positions the same copy
+    // writes); the attention kernels read them through their device hooks - GqaWindowSeg::pos_dev and
+    // attn_qk_prepare's cell0_dev - as the dense forward's captured graphs do.  ctx_send stays host-side ahead of
+    // the launch: its ring logic and staging copies are not capturable, and the head reads map_ after them.
+    struct DraftGraph { cudaGraphExec_t exec = nullptr; bool broken = false; };
+    std::vector<DraftGraph> df_graphs_;   ///< [session], sized with rings_ at load
+    std::mutex df_graph_mu_;              ///< held across a session's capture and its launch
+    bool df_graph_broken_ = false;        ///< a capture failed: every session falls back to the direct path
+    /// The draft body's launches in the stock order (the setup copies in, the layers, the head, the selector, the
+    /// drafts out).  `pdl` starts the block's kernels as programmatic dependents (a failed capture is retried
+    /// plain).  `captured` routes pos and the cache's first cell through pos3 (the device hooks) instead of the
+    /// host values.  The caller has written h_meta_ and queued ctx_send's copies on `s` before this runs.
+    bool record_draft_body(int sess, int64_t pos, cudaStream_t s, bool pdl, bool captured, std::string& err);
+    /// The session's graph, captured on its first draft (the body recorded, not run; the launch that follows
+    /// produces the drafts), instantiated and uploaded once.  False leaves the session to the direct path.
+    bool capture_draft_graph(int sess, cudaStream_t s, std::string& err);
 };
 
 }  // namespace basalt::core
