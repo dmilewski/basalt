@@ -68,6 +68,7 @@ public:
     Result decode_batch(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
         if (n == 1) return peers[0]->decode_window(reqs[0]);
         const std::string who = batch_name();
+        if (Result own; batch_own(peers, reqs, n, own)) return own;
         std::vector<BatchSession*> ss;
         for (int i = 0; i < n; ++i) {
             BatchSession* s = dynamic_cast<BatchSession*>(peers[i]);
@@ -299,6 +300,11 @@ protected:
 
     /// The error messages' prefix: the model's name.
     virtual const char* batch_name() const = 0;
+    /// True when the model ran these windows as one of its own (`res` its result), rows beside the requests' in it.
+    virtual bool batch_own(ModelSession* const* peers, const DecodeRequest* reqs, int n, Result& res) {
+        (void) peers, (void) reqs, (void) n, (void) res;
+        return false;
+    }
     /// The positions a session holds.
     virtual int64_t batch_context() const = 0;
     /// The model's shared batch state (the same object for every session of one model).

@@ -77,6 +77,10 @@ void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
 }
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+    if (m_.solo()) {   // each session's last window left its drafts
+        for (int i = 0; i < count; ++i) static_cast<Session*>(peers[i])->solo_begin(anchors[i], pos[i]);
+        return {};
+    }
     if (count <= 0) return {};
     std::vector<Session*> ss((size_t) count);
     for (int i = 0; i < count; ++i) {
