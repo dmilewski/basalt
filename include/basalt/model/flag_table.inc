@@ -1,7 +1,7 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 // table preamble 3557 sha256 ae4442590b8ed6369c176ddb799da725c1dfa5fc0ecec55536da84e8ec6db305
 //
-// table engine 72843 sha256 0ea53bc9111acaf3c61f850562b3b5fda928557c3458dc5419b54029d860bff0
+// table engine 72858 sha256 1e7baa07d0067915060c0534cc9d2099fdb66d124bb76ea5b397a7ae47301eea
 //
 // table server 33829 sha256 15a9218108794b653d53776d064dcba2d281b36e7f911c20d01e4b1454d76941
 //
@@ -111,7 +111,7 @@ BASALT_FLAG(peer_reserve_mib, "--peer-reserve-mib", Custom, true, false, 0x0, 0x
 BASALT_FLAG(plan_reclaim_mib, "--plan-reclaim-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_inflight, "--ple-inflight", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(ple_io, "--ple-io", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(ple_io, "--ple-io", String, false, false, 0x413, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_row_cache, "--ple-row-cache", I64, false, false, 0x3, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(pool_affinity, "--pool-affinity", Choice, true, false, 0x0, 0x0, 0, "auto|p-cores|all", "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", "basalt generate")
 BASALT_FLAG(pool_workers, "--pool-workers", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
