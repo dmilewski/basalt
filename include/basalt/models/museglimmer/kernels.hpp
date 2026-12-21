@@ -158,6 +158,8 @@ struct Attn {
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
+    float* solo_act = nullptr;           ///< [solospec] the gated output of the rows from solo_r0 on, as fp32 rows too
+    int solo_r0 = 0;
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -191,6 +193,23 @@ struct StageHostKv {
     int64_t from_cell = -1;   ///< Tail: explicit starting cell when >= 0
 };
 void stage_host_kv(const StageHostKv& s, void* stream);
+
+/// [solospec] The up product of low-rank pairs, added: y[r][c'] += scale * sum_k bt[k][c] z[r][kSoloRank g + k] for c < n_out,
+/// bt [kSoloRank][n_out] BF16. The outputs c < n_first are group g = 0 with c' = c, the later ones groups of n_group from 1
+/// with c' = c + skip.
+constexpr int kSoloRank = 64;
+struct SoloUp {
+    float* y = nullptr;
+    int64_t ld_y = 0;
+    const float* z = nullptr;
+    int64_t ld_z = 0;
+    const uint16_t* bt = nullptr;
+    int n_out = 0, n_first = 0, n_group = 1, skip = 0;
+    float scale = 1.f;
+};
+void solo_up(const SoloUp& u, int rows, void* stream);
+/// Column `token` of `rows` (at most 64) logit rows to -inf.
+void solo_mask(float* logits, int64_t ld, int rows, int token, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
