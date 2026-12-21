@@ -148,9 +148,10 @@ struct SingleCardPlacement {
 
 /// Pure single-card embedding placement decision from precomputed byte budgets (no CUDA calls; CPU-testable).
 /// `host_pinnable`: known page-locked host RAM budget in bytes, or nullopt when unknown.
+/// `host_asked`: --ple-io ram, the embedding goes to RAM on a card with room for it too.
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
-                                                 bool vram_known, std::optional<uint64_t> host_pinnable);
+                                                 bool vram_known, std::optional<uint64_t> host_pinnable, bool host_asked = false);
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
