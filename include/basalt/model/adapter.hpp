@@ -359,6 +359,8 @@ public:
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.
     /// The caller also checks that the next proposal fills another window within the session's limits.
+    /// The last window left the next one's drafts itself: they cost nothing more, so every round takes them.
+    virtual bool drafts_in_window() const { return false; }
     virtual bool skip_draft_for_series(int rows) const { (void) rows; return false; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
