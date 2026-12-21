@@ -49,7 +49,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.gu = f(2 * R * g.n_ff);
         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
     }
-    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    s.tree_rows = solo_depth() > 0 ? (int) R : kRows;
+    s.tree = (int32_t*) a((size_t) s.tree_rows * (kTreeSlots + 1) * 4);
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
     if (role != Shared::Role::Later && drafter && g.draft.layers > 0)
         lay_draft(s.draft, g, R, main ? (blog ? R : kRows) : 0, a);
@@ -306,6 +307,7 @@ bool Session::init(std::string& err) {
             else if (ok) pinned_.push_back(*p);
         }
     }
+    if (ok && !solo_init()) ok = false;
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
         bool took = true;
         void* p = alloc(bytes, took);
