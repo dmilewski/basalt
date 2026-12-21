@@ -60,6 +60,12 @@ int lookup_limit(const Pools& pools, int64_t pos) {
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
+/// Whether a tap follows layer `l`.
+constexpr bool tap_after(int l) {
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] == l) return true;
+    return false;
+}
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
