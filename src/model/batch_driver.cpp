@@ -6,6 +6,7 @@ namespace basalt::model {
 Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeRequest* reqs, int n) {
     if (n == 1) return peers[0]->decode_window(reqs[0]);
     const std::string who = batch_name();
+    if (Result own; batch_own(peers, reqs, n, own)) return own;
     std::vector<BatchSession*> ss;
     for (int i = 0; i < n; ++i) {
         BatchSession* s = dynamic_cast<BatchSession*>(peers[i]);

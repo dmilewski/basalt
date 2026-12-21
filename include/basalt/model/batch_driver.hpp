@@ -78,6 +78,11 @@ protected:
 
     /// The error messages' prefix: the model's name.
     virtual const char* batch_name() const = 0;
+    /// True when the model ran these windows as one of its own (`res` its result), rows beside the requests' in it.
+    virtual bool batch_own(ModelSession* const* peers, const DecodeRequest* reqs, int n, Result& res) {
+        (void) peers, (void) reqs, (void) n, (void) res;
+        return false;
+    }
     /// The positions a session holds.
     virtual int64_t batch_context() const = 0;
     /// The model's shared batch state (the same object for every session of one model).
