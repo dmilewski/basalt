@@ -141,10 +141,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows: a short chunk copies in experts and borrows its room
+// from the tier (the time of some 90 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
+    constexpr int kCopiedFrom = 96;
     return m_.experts_off() ? kCopiedFrom : 2 * kRows;
 }
 

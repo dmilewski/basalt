@@ -9,6 +9,7 @@
 // when the conversation decodes again (end).
 #pragma once
 
+#include "basalt/kernels/cpu/pool.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,6 +31,7 @@ struct RouterArgs;
 namespace basalt::models::mistral5 {
 
 class Session;
+class HostStager;
 struct Work;
 
 /// A prompt can borrow the tail of the expert arena. Only the allocations outside it need freeing.
@@ -64,6 +67,9 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    /// A read of up to this many rows takes only the experts its rows chose: it waits for each layer's choices first. Of
+    /// those off the card the CPU computes the ones with the fewest rows while the others are copied in.
+    static constexpr int kPickedRows = 4096;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -147,6 +153,7 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, std::string& err);
+    void picked_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
@@ -158,7 +165,7 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
-    int banks_ = 2;
+    int banks_ = 2;                     // of the staging: one layer's for a short read or inside an external loan, else two
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
@@ -176,6 +183,20 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    std::unique_ptr<HostStager> stager_;             // the copies from RAM that is not page-locked
+    uint64_t ticket_[2] = {};                        // the stager's, of each half's copies (0: not its)
+    // a short read's split (picked_experts): the CPU's pairs, computed by the tier's pool on a thread of their own
+    static constexpr int kCpuPairs = 12288;          // pairs of a layer the CPU takes at most
+    bool picked_ = false, short_ = false;            // this read is a short one; the open buffers are one's
+    int32_t* ids_h_ = nullptr;                       // pinned [kPickedRows][k] a layer's choices, the CPU's left out
+    int32_t* ids_ = nullptr;                         // the same on the card
+    float* cpu_in_ = nullptr;                        // pinned [kPickedRows][n_latent]
+    float* cpu_out_ = nullptr;                       // mapped [kCpuPairs][n_latent]
+    int32_t* cpu_dst_ = nullptr;                     // mapped [kCpuPairs] each row's place
+    uint8_t* cpu_act_ = nullptr;                     // [kPickedRows][kNativeActBytes]
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> cpu_jobs_;
+    std::vector<int32_t> cpu_tokens_;                // the rows the CPU's pairs read
+    std::future<void> cpu_run_;
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
@@ -184,6 +205,7 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        int e = -1;               // the expert
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the

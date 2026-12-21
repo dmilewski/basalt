@@ -99,6 +99,13 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     }
 }
 
+__global__ void __launch_bounds__(kThreads) scatter_rows_kernel(const float* __restrict__ from, const int32_t* __restrict__ dst,
+                                                                 int width, float* __restrict__ out) {
+    float* o = out + (size_t) dst[blockIdx.x] * width;
+    from += (size_t) blockIdx.x * width;
+    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = from[i];
+}
+
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
 template <bool Full>
@@ -787,6 +794,12 @@ void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
     if (n <= 0) return;
     bf16_split_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);
     check("bf16_split");
+}
+
+void scatter_rows(const float* from, const int32_t* dst, int n, int width, float* out, void* stream) {
+    if (n <= 0) return;
+    scatter_rows_kernel<<<n, kThreads, 0, (cudaStream_t) stream>>>(from, dst, width, out);
+    check("scatter_rows");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
