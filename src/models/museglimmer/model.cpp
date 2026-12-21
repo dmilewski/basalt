@@ -6,6 +6,7 @@
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/host_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -159,6 +160,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -219,6 +221,9 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
     return static_cast<float*>(p);
 }
 
+// --ple-io ram, one card: the token embedding stays in page-locked RAM, so its room on the card goes to the caches.
+static bool embd_in_ram(bool split, const std::string& ple_io) { return !split && ple_io == "ram"; }
+
 bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
@@ -227,22 +232,33 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
-        err = "out of device memory loading " + name;
-        return false;
-    }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
-    it.device = load_dev_;
+    void* p = nullptr;
+    if (name == "token_embd" && embd_in_ram(cut_.split(), flags_.ple_io)) {   // a token reads one row: the card reads it over the bus
+        if (core::host_alloc(&p, t->bytes, cudaHostAllocMapped) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot pin the token embedding in RAM";
+            return false;
+        }
+        embd_host_ = p;
+        it.host = static_cast<uint8_t*>(p);
+    } else {
+        p = device_buf(t->bytes);
+        if (!p) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+        it.dev = p;
+        it.device = load_dev_;
+        weight_bytes_ += t->bytes;
+    }
     reads.add(it);
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
-    weight_bytes_ += t->bytes;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
 }
@@ -576,6 +592,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
+        if (name == "token_embd.weight" && embd_in_ram(split, req.ple_io)) continue;
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
