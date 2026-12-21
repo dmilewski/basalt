@@ -104,7 +104,7 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
 
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
-                                                 bool vram_known, std::optional<uint64_t> host_pinnable) {
+                                                 bool vram_known, std::optional<uint64_t> host_pinnable, bool host_asked) {
     SingleCardPlacement out;
     out.gpu_weights = packed_weights;
     out.workspace = workspace;
@@ -112,7 +112,7 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     out.conv = conv;
     const uint64_t need = out.workspace + out.reserve + out.conv;
     const bool tight = vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
-    if (tight && !pack.mx8) {
+    if ((tight || host_asked) && !pack.mx8) {
         if (const TensorRef* te = pack.find("token_embd.weight"); te && te->type == kTypeNvfp4Planes) {
             const uint64_t embd_vram = core::cuda_malloc_bytes(te->bytes);
             if (out.gpu_weights >= embd_vram && (!host_pinnable.has_value() || *host_pinnable >= te->bytes)) {
