@@ -450,11 +450,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const int rem = rows % rows_;
         return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
     };
-    const int chunks = most > 0 ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
-    const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
-    uint64_t extra = most > 0 ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
+    int beside = most > 0 ? whole() - 1 : 0;
     for (int round = 0;; ++round) {
-        const uint64_t need = own + extra + halves_ * (uint64_t) most * slot;   // above the tier's floor
+        const uint64_t need = own + ((uint64_t) beside * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) + halves_ * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for the prompt path";
@@ -482,25 +480,25 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "could not move the expert copies for the prompt";
             return false;
         }
-        if (!lent && tail_rows > 0) {   // the riding piece's stream goes first, and the chunks' streams are asked for as a read without
-            tail_rows = 0;              // a rider asks: its first pass is the first of the passes the chunks spread over evenly
-            const int total = (rows + rows_ - 1) / rows_, passes = (total + pass_limit() - 1) / pass_limit();
-            extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (total + passes - 1) / passes) - 1) * rows_ * pass_row_bytes(g) : 0;
+        // Narrower chunks that share a pass's copies read faster than wide ones that each copy the experts in, so the
+        // width goes first, down to kHomeChunk, then the riding piece's stream, then the chunks of a pass.
+        if (!lent && tail_rows > 0 && rows_ <= kHomeChunk) {
+            tail_rows = 0;
+            beside = most > 0 ? whole() - 1 : 0;
             round = -1;
             continue;
         }
-        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
-            extra = 0;
+        if (!lent && beside > 0 && rows_ <= kHomeChunk) {
+            beside /= 2;
             round = -1;
             continue;
         }
-        if (!lent && rows_ > kMinChunk) {
+        if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
-            // Retry the shared expert pass at the new width. Its extra streams shrank too.
-            extra = rows_ * extra_per_row;
+            if (beside > 0) beside = whole() - 1;
             round = -1;
             continue;
         }
@@ -1074,7 +1072,7 @@ void PromptPath::picked_experts(int l, const float* lat, const int32_t* ids, int
     }
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) P, out, st, m_.tier()->sparse_down());
+                    (int64_t) P, out, st, m_.tier()->sparse_down(), m_.tier()->fmt(l).down_sectors);
     if (take > 0) {
         cpu_run_.get();
         scatter_rows(cpu_out_, cpu_dst_, pairs, LT, out, st);
