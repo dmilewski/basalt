@@ -10,6 +10,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
+    solo_rows_ = 0;
+    if (model::Result t; m_.solo() && solo_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
@@ -166,6 +168,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+    solo_rows_ = 0;
     if (ds_ && !no_context(v)) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     head_rows_ = h;
     if (h == 0) return;

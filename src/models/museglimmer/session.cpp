@@ -34,7 +34,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
-    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    s.tree_rows = solo_depth() > 0 ? (int) R : kRows;
+    s.tree = (int32_t*) a((size_t) s.tree_rows * (kTreeSlots + 1) * 4);
     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
@@ -205,6 +206,7 @@ bool Session::init(std::string& err) {
             else if (ok) pinned_.push_back(*p);
         }
     }
+    if (ok && !solo_init()) ok = false;
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
         bool took = true;
         void* p = alloc(bytes, took);

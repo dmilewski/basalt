@@ -342,6 +342,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
     flags_ = req;
+    if (solo_depth() > 0) flags_.draft = false;   // the target drafts for itself (solospec.hpp)
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
@@ -376,7 +377,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
-    if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+    if (flags_.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+    if (solo_depth() > 0 && req.spec >= 2) {
+        if (cut_.split() || sessions() > kSoloSlots) return fail("solospec takes one card and at most max-running " + std::to_string(kSoloSlots));
+        if (!load_solo(path, err)) return fail(err);
+    }
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
     {
