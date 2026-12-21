@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 8feac2e9d4ed2594d223a2a7c9befbe51fc6e1842db9e42c967577256dc34549
+// table sha256 bde4874d28fa17f5b588bcf822fb5a03d9e12da96bbeef5fa7ca92760f7489d0
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -135,6 +135,7 @@ BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(shared_expert_arena, "--shared-expert-arena", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(short_read, "--short-read", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
+BASALT_FLAG(solospec, "--solospec", Int, false, false, 0x400, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(spec, "--spec", Int, false, false, 0x7ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(spec_corrupt, "--spec-corrupt", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(spec_oracle, "--spec-oracle", String, false, false, 0x113, 0x0, 0, "", "", "basalt")

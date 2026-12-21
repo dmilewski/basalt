@@ -1,0 +1,34 @@
+// src/models/museglimmer/solospec.hpp - SoloSpec drafting (NVIDIA): the target drafts for itself. A decode window holds its
+// V verified rows, then V + d mask tokens at the positions after the first; a low-rank adapter on the attention's
+// projections works on the mask rows alone, which see the whole window. Their picks are the next window's d drafts,
+// whichever of the V - 1 drafts are kept. The verified rows are a plain window's: they see no mask row and no adapter.
+//
+// On with --solospec d (1 .. kSoloDepth): the adapter's GGUF (Muse-Glimmer-1.5-30B-SoloSpec-F16.gguf, oneiron-dev)
+// beside the pack. One session, one card, in place of the pack's DFlash 2 drafter.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::models::museglimmer {
+
+constexpr int kSoloDepth = 4;   ///< a window of d + 1 verified rows takes 3 d + 2 of kRows
+constexpr int32_t kSoloMask = 201818;
+constexpr const char* kSoloFile = "Muse-Glimmer-1.5-30B-SoloSpec-F16.gguf";
+
+/// A layer's pairs, BF16: the q, k and v downs in one [3 kSoloRank][n_embd], their ups in one [kSoloRank][q + k + v outputs]
+struct SoloLayer {
+    const uint16_t *in_a = nullptr, *in_b = nullptr;
+    const uint16_t *out_a = nullptr, *out_b = nullptr;   ///< [kSoloRank][n_head hd], [kSoloRank][n_embd]
+};
+struct SoloWeights {
+    int depth = 0;
+    float scale = 1.f;
+    std::vector<SoloLayer> layers;
+};
+/// The depth --solospec asks for, 0 when it is off.
+int solo_depth();
+void set_solo_depth(int d);
+
+}  // namespace basalt::models::museglimmer

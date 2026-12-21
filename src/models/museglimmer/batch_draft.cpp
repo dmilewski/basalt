@@ -9,6 +9,10 @@
 namespace basalt::models::museglimmer {
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+    if (m_.solo()) {   // one session: its last window left the drafts
+        solo_begin(pos[0]);
+        return {};
+    }
     if (count <= 0) return {};
     std::vector<Session*> ss((size_t) count);
     for (int i = 0; i < count; ++i) {

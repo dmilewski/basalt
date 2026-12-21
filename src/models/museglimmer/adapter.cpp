@@ -4,6 +4,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
 #include "models/museglimmer/adapter.hpp"
@@ -70,11 +71,21 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
+        if (const int d = solo_depth()) return d + 1;
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
         return draft_block(o.model);
     }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& v, model::FlagArgs&, program::CommonOptions&, int&) const override {
+        if (row.id != model::Flag::solospec) return false;
+        set_solo_depth((int) v.number);
+        return true;
+    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        if (const int d = solo_depth()) {
+            o.spec = d + 1;
+            return std::nullopt;
+        }
         const int block = draft_block(o.model);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);

@@ -205,6 +205,7 @@ bool Session::init(std::string& err) {
             else if (ok) pinned_.push_back(*p);
         }
     }
+    if (ok && !solo_init()) ok = false;
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
         bool took = true;
         void* p = alloc(bytes, took);
