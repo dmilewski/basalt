@@ -210,7 +210,7 @@ bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable,
-                                                 bool draft) {
+                                                 bool draft, bool host_asked) {
     SingleCardPlacement out;
     out.gpu_weights = packed_weights;
     out.workspace = workspace;
@@ -220,7 +220,7 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     const auto is_tight = [&] {
         return vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
     };
-    if (is_tight()) {
+    if (is_tight() || host_asked) {
         const TensorRef* te = pack.find("token_embd.weight");
         if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
     }
@@ -303,7 +303,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         free_vram,
         vram_known,
         embd_pinnable,
-        allow_selector_offload(req));
+        allow_selector_offload(req),
+        req.ple_io == "ram");
 }
 
 static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
