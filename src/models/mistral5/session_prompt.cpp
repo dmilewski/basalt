@@ -157,10 +157,10 @@ int Session::prefill_alone_rows() const {
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows: a short chunk copies in experts and borrows its room
+// from the tier (the time of some 90 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
+    constexpr int kCopiedFrom = 96;
     return m_.experts_off() ? kCopiedFrom : 2 * kRows;
 }
 
