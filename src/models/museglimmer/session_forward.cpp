@@ -35,7 +35,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                       bool tree, int64_t remaining) {
     stage(tokens, rows, pos0, positions);
     if (tree)
-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) x_->tree_rows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     int64_t min_pos = pos0;
     if (positions)
         for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
@@ -83,6 +83,11 @@ bool Session::check(std::string& err) {
 // The caches of layer l for the rows of the call: the batch window's segments, or this session's own.
 KvSegs Session::kv_segs(int l) const {
     KvSegs s;
+    if (solo_segs_) {
+        s.at = solo_segs_->at;
+        for (int i = 0; i < s.at.n; ++i) s.c[i] = solo_segs_->ss[i]->caches_[(size_t) l];
+        return s;
+    }
     if (!view_) {
         s.c[0] = caches_[(size_t) l];
         return s;
@@ -104,6 +109,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
         if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
+        g.solo_r0 = a.solo_r0 - r0;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
             for (int k = 0; k < a.kv.at.n; ++k) {
@@ -281,9 +287,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
+        if (solo_v_ > 0) solo_in(x, l, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
-        p.pos = pos;
+        p.pos = solo_v_ > 0 ? x.tree + (size_t) x.tree_rows * kTreeSlots : pos;   // [solospec] a mask row's rotary position, not the last
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
         p.kv_type = m_.layer_kv_type(l);
@@ -323,7 +330,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
         a.scratch = x.attn_scr;
         a.act = x.act;
-        a.tree = p.tree;
+        a.tree = solo_v_ > 0 ? nullptr : p.tree;   // [solospec] every cell holds its own row's keys
+        if (solo_v_ > 0) a.solo_act = x.mlp, a.solo_r0 = solo_v_;
         if (w.stq_o.blob) {
             a.stq_suh = w.stq_o.suh();
             a.stq_hi = x.stq.act_hi;
@@ -337,6 +345,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
+        if (solo_v_ > 0) solo_out(x, l, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
@@ -417,6 +426,10 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
+    if (solo_test_ > 0) {   // the rows' drafts were drawn (solospec.cpp)
+        sp.drafts = solo_ids_, sp.q_ids = solo_ids_ + kSoloDepth, sp.q_p = solo_q_;
+        sp.q_n = kSoloDraw, sp.n_drawn = solo_test_;
+    }
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
