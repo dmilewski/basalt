@@ -234,6 +234,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+    if (a.solo_act && r >= a.solo_r0) a.solo_act[((size_t) (r - a.solo_r0) * sh.n_head + head) * hd + d] = o;
     if (a.stq_suh) {
         const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));
         const float v = bk::stq_detail::fwht128(o * sv, fwht_sm, d);
