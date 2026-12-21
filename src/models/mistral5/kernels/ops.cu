@@ -99,6 +99,13 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     }
 }
 
+__global__ void __launch_bounds__(kThreads) scatter_rows_kernel(const float* __restrict__ from, const int32_t* __restrict__ dst,
+                                                                 int width, float* __restrict__ out) {
+    float* o = out + (size_t) dst[blockIdx.x] * width;
+    from += (size_t) blockIdx.x * width;
+    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = from[i];
+}
+
 __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float hi = __uint_as_float((uint32_t) hl[i] << 16);
@@ -789,6 +796,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
     bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
+}
+
+void scatter_rows(const float* from, const int32_t* dst, int n, int width, float* out, void* stream) {
+    if (n <= 0) return;
+    scatter_rows_kernel<<<n, kThreads, 0, (cudaStream_t) stream>>>(from, dst, width, out);
+    check("scatter_rows");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
