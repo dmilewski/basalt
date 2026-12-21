@@ -86,8 +86,10 @@ struct Shared {
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
-    int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    int32_t* tree = nullptr;                                             // a tree window's key tables [tree_rows][kTreeSlots], then its rows' depths [tree_rows]
+    int tree_rows = kRows;
     model::BatchShared batch;
+    unsigned solo_turn = 0;                                              // [solospec] whose turn it is to go without mask rows
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
@@ -149,6 +151,7 @@ protected:
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
+    bool batch_own(model::ModelSession* const* peers, const model::DecodeRequest* reqs, int n, model::Result& res) override;   // solospec.cpp
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
@@ -177,7 +180,7 @@ public:
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    int max_window() const override { return m_.has_drafter() || m_.solo() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
     // A short series can displace a longer exact copy or a full block of neural drafts.
     bool full_series_only() const override { return m_.cut().split(); }
@@ -186,6 +189,7 @@ public:
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
     }
     int window_limit(int64_t pos) const override { return max_lookup_window() > kRows ? lookup_limit(pooled_, pos) : 0; }
+    bool drafts_in_window() const override { return m_.solo() != nullptr; }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
@@ -329,6 +333,38 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    // [solospec] solospec.cpp: the windows whose mask rows draft for the next one
+    bool solo_init();
+    void solo_in(Shared& x, int l, int rows, cudaStream_t st);
+    void solo_out(Shared& x, int l, int rows, cudaStream_t st);
+    bool solo_window(const model::DecodeRequest& r, model::Result& res);   // false: the window runs plain
+    // r's rows from v0 and its mask rows (`d` drafts) from m0: tokens, positions and, in the leader's `table` of `size` rows, keys
+    static void solo_lay(const model::DecodeRequest& r, int d, int v0, int m0, int32_t* tok, int32_t* pos, int32_t* table, int size);
+    // the picks of r's rows (logits_) and the candidates of its draft rows (`lg`, their states `x`), queued on st; null: failed
+    const int32_t* solo_draw(const model::DecodeRequest& r, int d, float* lg, const float* x, std::string& err, cudaStream_t st);
+    void solo_keep(const model::DecodeRequest& r, int d);   // what solo_begin reads of a window that has run
+    bool solo_shared(const std::vector<uint64_t>& key, int rows, std::string& err);   // a shared window, by its graph
+    struct SoloSegs {
+        bk::WindowSegs at;
+        const Session* ss[2 * kSoloSlots] = {};
+    };
+    const SoloSegs* solo_segs_ = nullptr;    // the running window's, when sessions share it
+    void solo_begin(int32_t anchor, int64_t pos);
+    void solo_end(int32_t* ids, float* conf, int max_n, int& n);
+    int solo_v_ = 0;                         // the running window's verified rows, the mask rows after them (0: no mask rows)
+    int64_t solo_w0_ = 0;                    // the last window's first position and verified rows (0: it left no drafts)
+    int solo_rows_ = 0;
+    int solo_d_ = 0;                         // ... and the drafts its mask rows hold
+    int solo_n_ = 0;                         // the drafts solo_begin chose
+    float* solo_lp_h_ = nullptr;             // the draft rows' candidates (row_logprobs)
+    float *solo_st_ = nullptr, *solo_st_h_ = nullptr;   // ... and their states' products for the head [kRows][2 rank]
+    int32_t* solo_ids_ = nullptr;            // on the card: the drafts, then the tokens each was drawn from [kSoloDepth][kSoloDraw], then kRows zeros
+    float* solo_q_ = nullptr;                // ... and their chances
+    int32_t* solo_ids_h_ = nullptr;
+    float* solo_q_h_ = nullptr;
+    float solo_temp_ = 0.f;                  // the drafts are drawn at this temperature (0: each row's best)
+    uint64_t solo_seed_ = 0;
+    int solo_test_ = 0;                      // the running window's drafts that draw() keeps by their chances
 };
 
 }  // namespace basalt::models::museglimmer
