@@ -83,50 +83,91 @@ __device__ __forceinline__ void ue8m0_from_amax(float amax, uint8_t& sb, float& 
     }
 }
 
-// Quantizes 128 contiguous floats held by a 128-thread group (4 warps = 4 MXFP8 32-element blocks) into coalesced
-// E4M3 codes (32 x uint32_t stores) and 4 UE8M0 scales (1 x uint32_t store). `sbuf` holds 128 bytes + 4 bytes/group.
-__device__ __forceinline__ void quant128_mxfp8(float v, uint8_t* sbuf, uint8_t* codes, uint8_t* scales,
-                                               size_t row, int K, int blk, int i128, int all_rows) {
-    const int w = i128 >> 5, lane = i128 & 31;
-    float amax = fabsf(v);
+// N transforms of fwht128's steps side by side in a 128-thread group, sharing its barriers. `sm`: [N][kHad] a group.
+template <int N>
+__device__ __forceinline__ void fwht128_n(float (&v)[N], float* sm, int i) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    uint8_t sb;
-    float inv;
-    ue8m0_from_amax(amax, sb, inv);
-    const uint8_t code = (uint8_t) __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
-    sbuf[i128] = code;
-    if (lane == 0) sbuf[128 + w] = sb;
-    __syncthreads();
-    if (i128 < 32) {
-        reinterpret_cast<uint32_t*>(codes + row * (size_t) K + (size_t) blk * kHad)[i128] =
-            reinterpret_cast<const uint32_t*>(sbuf)[i128];
+    for (int k = 0; k < N; ++k)
+#pragma unroll
+        for (int len = 1; len < 32; len <<= 1) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[k], len);
+            v[k] = (i & len) ? o - v[k] : v[k] + o;
+        }
+#pragma unroll
+    for (int len = 32; len < kHad; len <<= 1) {
+#pragma unroll
+        for (int k = 0; k < N; ++k) sm[k * kHad + i] = v[k];
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const float o = sm[k * kHad + (i ^ len)];
+            v[k] = (i & len) ? o - v[k] : v[k] + o;
+        }
+        __syncthreads();
     }
-    if (i128 == 0) {
-        reinterpret_cast<uint32_t*>(scales)[(size_t) blk * (size_t) all_rows + row] =
-            *reinterpret_cast<const uint32_t*>(sbuf + 128);
-    }
-    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < N; ++k) v[k] *= 0.08838834764831845f;
 }
+
+// Quantizes N runs of 128 contiguous floats held by a 128-thread group (4 warps = 4 MXFP8 32-element blocks each) into
+// coalesced E4M3 codes (32 x uint32_t stores) and 4 UE8M0 scales (1 x uint32_t store): run k to row `row[k]`, block
+// `blk[k]` where live[k]. `sbuf` holds N x (128 bytes + 4 bytes) a group; the group's threads have passed a barrier since
+// its last use.
+constexpr int kQBuf = 132;
+template <int N>
+__device__ __forceinline__ void quant128_mxfp8(const float (&v)[N], uint8_t* sbuf, uint8_t* codes, uint8_t* scales,
+                                               const size_t (&row)[N], const int (&blk)[N], const bool (&live)[N], int K,
+                                               int i128, int all_rows) {
+    const int w = i128 >> 5, lane = i128 & 31;
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        float amax = fabsf(v[k]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        uint8_t sb;
+        float inv;
+        ue8m0_from_amax(amax, sb, inv);
+        sbuf[k * kQBuf + i128] = (uint8_t) __nv_cvt_float_to_fp8(v[k] * inv, __NV_SATFINITE, __NV_E4M3);
+        if (lane == 0) sbuf[k * kQBuf + 128 + w] = sb;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        if (!live[k]) continue;
+        const uint32_t* s = reinterpret_cast<const uint32_t*>(sbuf + k * kQBuf);
+        if (i128 < 32) reinterpret_cast<uint32_t*>(codes + row[k] * (size_t) K + (size_t) blk[k] * kHad)[i128] = s[i128];
+        if (i128 == 0) reinterpret_cast<uint32_t*>(scales)[(size_t) blk[k] * (size_t) all_rows + row[k]] = s[32];
+    }
+}
+
+constexpr int kTokBatch = 8;   // tokens a block of the 128-thread stages takes
 
 // ---- Stage 1a: input Hadamard-128 + MXFP8 quantize (single matrix or dual gate+up) -----------------------------------
 
 __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_in_kernel(const void* x, bool x_bf16, const uint16_t* suh0,
                                                                    const uint16_t* suh1, uint8_t* codes,
                                                                    uint8_t* scales, int K, int M, int n_mat) {
-    __shared__ float sm[kHad];
-    alignas(16) __shared__ uint8_t sbuf[132];
+    constexpr int N = kTokBatch;
+    __shared__ float sm[N * kHad];
+    alignas(16) __shared__ uint8_t sbuf[N * kQBuf];
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int nb = K / kHad;
     const int m = (int) blockIdx.x / nb, b = (int) blockIdx.x % nb;
-    const int t = (int) blockIdx.y, i128 = (int) threadIdx.x;
+    const int t0 = (int) blockIdx.y * N, i128 = (int) threadIdx.x;
     const int i = b * kHad + i128;
-    const uint16_t* suh = m == 0 ? suh0 : suh1;
-    const float xv = load_act(x, x_bf16, (size_t) t * (size_t) K + (size_t) i);
-    const float sv = __half2float(__ushort_as_half(suh[i]));
-    const float v = fwht128(xv * sv, sm, i128);
-    quant128_mxfp8(v, sbuf, codes, scales, (size_t) m * (size_t) M + (size_t) t, K, b, i128, n_mat * M);
+    const float sv = __half2float(__ushort_as_half((m == 0 ? suh0 : suh1)[i]));
+    float v[N];
+    size_t row[N];
+    int blk[N];
+    bool live[N];
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        live[k] = t0 + k < M, blk[k] = b, row[k] = (size_t) m * (size_t) M + (size_t) (t0 + k);
+        v[k] = live[k] ? load_act(x, x_bf16, (size_t) (t0 + k) * (size_t) K + (size_t) i) * sv : 0.0f;
+    }
+    fwht128_n(v, sm, i128);
+    quant128_mxfp8(v, sbuf, codes, scales, row, blk, live, K, i128, n_mat * M);
 }
 
 // ---- Stage 1b (Stage-3 fusion): FP32 RMS norm + gate/up Hadamard-128 + MXFP8 quantize in ONE pass --------------------
@@ -141,8 +182,9 @@ __global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_kerne
     uint8_t* codes, uint8_t* scales, int K, int M) {
     __shared__ float part[kNormMxThreads / 32];
     __shared__ float inv_s;
-    __shared__ float sm[8][kHad];
-    alignas(16) __shared__ uint8_t sbuf[8][136];
+    constexpr int kIter = 2, N = 2 * kIter;   // K blocks and matrices a group transforms side by side
+    __shared__ float sm[8][N * kHad];
+    alignas(16) __shared__ uint8_t sbuf[8][N * kQBuf];
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = (int) blockIdx.x;
@@ -178,39 +220,26 @@ __global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_kerne
     __syncthreads();
     const float inv_rms = inv_s;
 
-    const int n_mat = suh1 ? 2 : 1;
-    for (int j = 0; j < n_iter; ++j) {
-        const int blk = j * 8 + grp;
-        const bool live = blk < nb;
-        const int idx = live ? (blk * kHad + i128) : 0;
-        const float xn = live ? (xv[j] * inv_rms * norm_w[idx]) : 0.0f;
-        for (int m = 0; m < n_mat; ++m) {
-            const uint16_t* suh = m == 0 ? suh0 : suh1;
-            const float sv = live ? __half2float(__ushort_as_half(suh[idx])) : 0.0f;
-            const float vh = fwht128(xn * sv, sm[grp], i128);
-            const int w = i128 >> 5, lane = i128 & 31;
-            float amax = fabsf(vh);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-            uint8_t sb;
-            float inv;
-            ue8m0_from_amax(amax, sb, inv);
-            sbuf[grp][i128] = (uint8_t) __nv_cvt_float_to_fp8(vh * inv, __NV_SATFINITE, __NV_E4M3);
-            if (lane == 0) sbuf[grp][128 + w] = sb;
-            __syncthreads();
-            if (live) {
-                const size_t row = (size_t) m * (size_t) M + (size_t) t;
-                if (i128 < 32) {
-                    reinterpret_cast<uint32_t*>(codes + row * (size_t) K + (size_t) blk * kHad)[i128] =
-                        reinterpret_cast<const uint32_t*>(sbuf[grp])[i128];
-                }
-                if (i128 == 0) {
-                    reinterpret_cast<uint32_t*>(scales)[(size_t) blk * (size_t) (n_mat * M) + row] =
-                        *reinterpret_cast<const uint32_t*>(sbuf[grp] + 128);
-                }
-            }
-            __syncthreads();
+    for (int j = 0; j < kNormMxHeld; j += kIter) {
+        if (j >= n_iter) break;
+        float v[N];
+        size_t row[N];
+        int blk[N];
+        bool live[N];
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const int jj = j + (k >> 1), m = k & 1;
+            blk[k] = jj * 8 + grp;
+            live[k] = blk[k] < nb;
+            row[k] = (size_t) m * (size_t) M + (size_t) t;
+            const int idx = live[k] ? blk[k] * kHad + i128 : 0;
+            const float xn = live[k] ? xv[jj] * inv_rms * norm_w[idx] : 0.0f;
+            v[k] = xn * (live[k] ? __half2float(__ushort_as_half((m == 0 ? suh0 : suh1)[idx])) : 0.0f);
         }
+        fwht128_n(v, sm[grp], i128);
+        quant128_mxfp8(v, sbuf[grp], codes, scales, row, blk, live, K, i128, 2 * M);
+        __syncthreads();
     }
 }
 
@@ -484,6 +513,7 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
 constexpr int kTmBT = 128, kTmBR = 256, kTmBK = 128;
 constexpr int kTmAct = 2 * kTmBT * kTmBK, kTmWgt = 2 * kTmBR * kTmBK;
 constexpr int kTmSmem = kTmAct + kTmWgt + 4 * 8;               // the stages, the ring's barriers
+constexpr int kShortStrip = 2048;                              // the weight strips of such short chunks
 constexpr int kTmMinRows = 512;                                // up to here the 128 x 128 tiles fill the card better
 constexpr int kTmHalf = 64, kTmFwht = 8;                       // epilogue: tokens at a time in shared memory, in a transform
 static_assert(kTmHalf * kTmBR * 4 + 2 * kTmFwht * kHad * 4 <= kTmAct + kTmWgt, "the epilogue must fit in the stages");
@@ -684,24 +714,36 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __gr
 __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
     const float* g_in, const float* u_in, int row0, int strip_rows, int total_rows, int M,
     float* y_f32, uint16_t* act_h, const uint16_t* down_suh, uint8_t* down_codes, uint8_t* down_scales) {
-    __shared__ float sm[kHad];
-    alignas(16) __shared__ uint8_t sbuf[132];
+    constexpr int N = kTokBatch;
+    __shared__ float sm[N * kHad];
+    alignas(16) __shared__ uint8_t sbuf[N * kQBuf];
     bk::pdl_launch_dependents();
     bk::pdl_wait();
-    const int t = (int) blockIdx.y;
-    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
+    const int t0 = (int) blockIdx.y * N, i128 = (int) threadIdx.x;
+    const int r_local = (int) blockIdx.x * kHad + i128;
     const int r = row0 + r_local;
-    const size_t idx_s = (size_t) t * (size_t) strip_rows + (size_t) r_local;
-    const float gv = g_in[idx_s];
-    const float uv = u_in[idx_s];
-    const float h = (gv / (1.0f + expf(-gv))) * uv;
-    if (y_f32) y_f32[(size_t) t * (size_t) total_rows + (size_t) r] = h;
-    if (act_h) act_h[(size_t) t * (size_t) total_rows + (size_t) r] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
-    if (down_suh) {
-        const float dv = fwht128(h * __half2float(__ushort_as_half(down_suh[r])), sm, (int) threadIdx.x);
-        quant128_mxfp8(dv, sbuf, down_codes, down_scales, (size_t) t, total_rows, (row0 / kHad) + (int) blockIdx.x,
-                       (int) threadIdx.x, M);
+    const float sv = down_suh ? __half2float(__ushort_as_half(down_suh[r])) : 0.0f;
+    float v[N];
+    size_t row[N];
+    int blk[N];
+    bool live[N];
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        const int t = t0 + k;
+        live[k] = t < M, blk[k] = (row0 / kHad) + (int) blockIdx.x, row[k] = (size_t) t;
+        v[k] = 0.0f;
+        if (!live[k]) continue;
+        const size_t idx_s = (size_t) t * (size_t) strip_rows + (size_t) r_local;
+        const float gv = g_in[idx_s];
+        const float uv = u_in[idx_s];
+        const float h = (gv / (1.0f + expf(-gv))) * uv;
+        if (y_f32) y_f32[(size_t) t * (size_t) total_rows + (size_t) r] = h;
+        if (act_h) act_h[(size_t) t * (size_t) total_rows + (size_t) r] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
+        v[k] = h * sv;
     }
+    if (!down_suh) return;
+    fwht128_n(v, sm, i128);
+    quant128_mxfp8(v, sbuf, down_codes, down_scales, row, blk, live, total_rows, i128, M);
 }
 
 // ---- Host helpers: dynamic SMEM setup, pool carving, and launchers ---------------------------------------------------
@@ -811,7 +853,7 @@ int max_strip_rows_for(size_t free_bytes, int K, int n_mat, int cap_rows) {
 // one tile per SM (a strip of 8 tiles x 16 token tiles on 70 SMs is two rounds, the second 58 tiles full).
 int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
     const int fit = max_strip_rows_for(free_bytes, K, 1, total);
-    if (M <= kTmMinRows || fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
+    if (M <= kTmMinRows || fit < 2 * kTmBR) return std::min(fit, kShortStrip);
     const int sms = current_device_sm_count();
     const int tok = (M + kTmBT - 1) / kTmBT, all = (total + kTmBR - 1) / kTmBR;
     const auto rounds = [&](int t) { return (t * tok + sms - 1) / sms; };
@@ -848,12 +890,15 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
                        static_cast<const float*>(x), norm_w, eps, gate.suh, up.suh, a_codes, a_scales, K, M);
         check_cuda_mx("stq_prompt_norm_mxfp8_in");
     } else {
-        bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (2 * (K / kHad)), (unsigned) M), dim3(kHad), 0, st,
+        bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (2 * (K / kHad)), (unsigned) ((M + kTokBatch - 1) / kTokBatch)), dim3(kHad), 0, st,
                        x, x_bf16, gate.suh, up.suh, a_codes, a_scales, K, M, 2);
         check_cuda_mx("stq_prompt_mxfp8_in_gu");
     }
     const int n_mat = (gate.rate_n == up.rate_n) ? 2 : 1;
-    const int strip_max = max_strip_rows_for(w_pool_bytes, K, n_mat, StqPromptScratch::kStripRows);
+    // u_gu holds [2][max_rows][kStripRows]: a short chunk's strips may be wider
+    const int strip_cap = M <= kTmMinRows && (int64_t) M * kShortStrip <= (int64_t) sc.max_rows * StqPromptScratch::kStripRows
+                              ? kShortStrip : StqPromptScratch::kStripRows;
+    const int strip_max = max_strip_rows_for(w_pool_bytes, K, n_mat, strip_cap);
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: gate/up weight strip pool too small");
     const int F = (int) gate.rows;
     for (int f0 = 0; f0 < F; f0 += strip_max) {
@@ -873,7 +918,7 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
             launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, st);
             launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, M, 2 * M, st);
         }
-        bk::launch_pdl(stq_prompt_mxfp8_swiglu_strip_kernel, dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad),
+        bk::launch_pdl(stq_prompt_mxfp8_swiglu_strip_kernel, dim3((unsigned) (strip / kHad), (unsigned) ((M + kTokBatch - 1) / kTokBatch)), dim3(kHad),
                        0, st, g_out, u_out, f0, strip, F, M, y_f32, act_h, down_suh, down_codes, down_scales);
         check_cuda_mx("stq_prompt_mxfp8_swiglu_strip");
     }
@@ -895,7 +940,7 @@ void stq_prompt_mxfp8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
     uint8_t* w_pool = a_scales + a_scales_b;
     size_t w_pool_bytes = pool_bytes - (a_codes_b + a_scales_b);
     if (sc.spare_bytes > w_pool_bytes) w_pool = sc.spare, w_pool_bytes = sc.spare_bytes;
-    bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st,
+    bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) ((M + kTokBatch - 1) / kTokBatch)), dim3(kHad), 0, st,
                    x, x_bf16, m.suh, m.suh, a_codes, a_scales, (int) m.K, M, 1);
     check_cuda_mx("stq_prompt_mxfp8_in");
     run_single_mxfp8_strips(m, a_codes, a_scales, w_pool, w_pool_bytes, y, ld_y, M, st);
