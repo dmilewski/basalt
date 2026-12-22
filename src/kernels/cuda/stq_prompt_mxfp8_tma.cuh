@@ -221,22 +221,34 @@ __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
     const float* g_in, const float* u_in, int row0, int strip_rows, int total_rows, int M,
     float* y_f32, uint16_t* act_h, const uint16_t* down_suh, uint8_t* down_codes, uint8_t* down_scales,
     CodeOrder order) {
-    __shared__ float sm[kHad];
-    alignas(16) __shared__ uint8_t sbuf[132];
+    constexpr int N = kTokBatch;
+    __shared__ float sm[N * kHad];
+    alignas(16) __shared__ uint8_t sbuf[N * kQBuf];
     bk::pdl_launch_dependents();
     bk::pdl_wait();
-    const int t = (int) blockIdx.y;
-    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
+    const int t0 = (int) blockIdx.y * N, i128 = (int) threadIdx.x;
+    const int r_local = (int) blockIdx.x * kHad + i128;
     const int r = row0 + r_local;
-    const size_t idx_s = (size_t) t * (size_t) strip_rows + (size_t) r_local;
-    const float gv = g_in[idx_s];
-    const float uv = u_in[idx_s];
-    const float h = (gv / (1.0f + expf(-gv))) * uv;
-    if (y_f32) y_f32[(size_t) t * (size_t) total_rows + (size_t) r] = h;
-    if (act_h) act_h[(size_t) t * (size_t) total_rows + (size_t) r] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
-    if (down_suh) {
-        const float dv = fwht128(h * __half2float(__ushort_as_half(down_suh[r])), sm, (int) threadIdx.x);
-        quant128_mxfp8(dv, sbuf, down_codes, down_scales, (size_t) t, total_rows, (row0 / kHad) + (int) blockIdx.x,
-                       (int) threadIdx.x, M, order);
+    const float sv = down_suh ? __half2float(__ushort_as_half(down_suh[r])) : 0.0f;
+    float v[N];
+    size_t row[N];
+    int blk[N];
+    bool live[N];
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        const int t = t0 + k;
+        live[k] = t < M, blk[k] = (row0 / kHad) + (int) blockIdx.x, row[k] = (size_t) t;
+        v[k] = 0.0f;
+        if (!live[k]) continue;
+        const size_t idx_s = (size_t) t * (size_t) strip_rows + (size_t) r_local;
+        const float gv = g_in[idx_s];
+        const float uv = u_in[idx_s];
+        const float h = (gv / (1.0f + expf(-gv))) * uv;
+        if (y_f32) y_f32[(size_t) t * (size_t) total_rows + (size_t) r] = h;
+        if (act_h) act_h[(size_t) t * (size_t) total_rows + (size_t) r] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
+        v[k] = h * sv;
     }
+    if (!down_suh) return;
+    fwht128_n(v, sm, i128);
+    quant128_mxfp8(v, sbuf, down_codes, down_scales, row, blk, live, total_rows, i128, M, order);
 }
