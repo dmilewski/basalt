@@ -174,6 +174,7 @@ public:
         return kv.growth(pos + 2 * kRows) <= budget ? 2 * kRows : kRows;
     }
     bool drafts_in_window() const override { return m_.solo() != nullptr; }
+    int copy_window() const override { return m_.solo() ? kRows : max_window(); }   // no mask rows beside copied drafts
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
