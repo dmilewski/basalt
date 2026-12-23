@@ -208,6 +208,8 @@ public:
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
+    // measured with 2048, 512, 256, 128: at 256 the windows run on the memory while the chunk computes, about 8 ms of its time each
+    int64_t beside_step_tokens() const override { return 256; }
     // a chunk's rows come out alike wherever the read is cut on its grid, and a checkpoint is one window of the rings
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : 2 * kChunk; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)

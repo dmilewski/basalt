@@ -23,7 +23,7 @@ inline std::atomic<bool>& beside_yield() {
 /// round runs, so no decoder waits longer than one step. A chunk reading beside spends a slice of its layers' share of its
 /// rows from the credit and waits while it is spent.
 constexpr int64_t kStepTokens = 2048;
-inline int64_t step_tokens(int rows) { return kStepTokens > rows ? kStepTokens - rows : 0; }
+inline int64_t step_tokens(int rows, int64_t step = kStepTokens) { return step > rows ? step - rows : 0; }
 inline std::atomic<int64_t>& beside_credit() {
     static std::atomic<int64_t> credit{0};
     return credit;
