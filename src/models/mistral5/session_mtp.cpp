@@ -276,8 +276,9 @@ void Session::draft_chain(int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // When step 0 rings RAM experts, route on the main stream first so attention does not delay the doorbell.
-        const bool ring = j == 0 && m_.experts()->draft_ram_step0();
+        // Where the drafter waits on RAM experts it does so in every step; they route on the main stream first so attention
+        // does not delay the doorbell.
+        const bool ring = m_.experts()->draft_ram_step0();
         const int32_t* ids = ring ? moe_route(w, mt.moe, w.xr, 1, true) : nullptr;
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
