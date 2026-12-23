@@ -302,8 +302,7 @@ private:
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
-    /// `vhead`: the head in its two stages, exact only on the rows a greedy pick or a list of at most kSamplerNarrowMax reads
-    /// (1), or those and every row within kVheadDepth of the best (2: min_p with no top_k).
+    /// `vhead`: the head in its two stages (head_screen), exact only on the rows a greedy pick or a min_p list reads.
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
