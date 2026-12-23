@@ -230,6 +230,8 @@ public:
         return m_.flags().prompt_cache_every > 0 ? m_.flags().prompt_cache_every : 2 * kChunk;
     }
     int prefill_beside_rows() const override { return 1; }
+    // measured with 2048, 512, 256, 128: at 256 the windows run on the memory while the chunk computes, about 8 ms of its time each
+    int64_t beside_step_tokens() const override { return 256; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
