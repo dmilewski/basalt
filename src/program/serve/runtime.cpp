@@ -477,6 +477,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             const size_t anchor = pos_of(checkpoint_anchor(checks));
             victim = at[basalt::program::conv_cache::eviction_victim(
                 stamps.data(), stamps.size(), o.prompt_cache, root < at.size() ? root : 0, anchor)];
+            if (keep_as_stride(checks, victim, slot_session(0).prompt_checkpoint_rows())) continue;
         }
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
@@ -597,11 +598,13 @@ bool Runtime::slot_turn_checkpoint(int b) {
     if (sl.pend_anchor)
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
-    const size_t strides = (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), is_stride<ConvCheckpoint>);
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
-                        (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0) + strides;
-    while (sl.checks.size() >= most) {
-        const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
+    const size_t others = basalt::program::conv_cache::slot_checkpoints(o.prompt_cache) + (has_media_prefix ? 1 : 0) +
+                          (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
+    const int64_t every = slot_session(b).prompt_checkpoint_rows();
+    const auto strides = [&] { return (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), is_stride<ConvCheckpoint>); };
+    while (sl.checks.size() >= others + strides()) {
+        size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
+        if (keep_as_stride(sl.checks, oldest, every) && (oldest = chain_stride_victim(sl.checks)) == sl.checks.size()) continue;
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
     c.anchor = sl.pend_anchor;
