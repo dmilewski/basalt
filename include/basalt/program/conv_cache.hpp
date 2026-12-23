@@ -47,22 +47,24 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
 /// and its two latest turn ends.  A client's side request between two turns of a chat (a guess at the user's next
 /// message, sent with the chat so far) continues the conversation on a branch the next turn does not take: its turn end
 /// is the slot's latest, and the next turn resumes from the one before it instead of reading all after the system
-/// prompt again.
+/// prompt again.  With a larger --prompt-cache as many as that: a client that rewrites an older message every turn (a tool
+/// output it shortens) leaves only the checkpoints before the change.
 constexpr size_t kSlotCheckpoints = 3;
+inline size_t slot_checkpoints(int64_t prompt_cache) { return std::max(kSlotCheckpoints, (size_t) std::max<int64_t>(prompt_cache, 0)); }
 
 /// The checkpoints inside long prompt parts (ConversationCheckpoint::kPeriodic) a chain keeps beside those, its deepest.
 /// They take only what the pool's other checkpoints leave (pool_most does not count them) and are the first to go.
-constexpr size_t kStrides = 4;
+constexpr size_t kStrides = 16;
 
 /// The most checkpoints the chains can hold together.  `slots` 0: the solo chain alone, `prompt_cache`.  One slot: the
-/// solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
-/// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, kSlotCheckpoints in
+/// solo chain and slot 0's slot_checkpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
+/// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, slot_checkpoints in
 /// every slot.
 inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
     if (prompt_cache <= 0) return 0;
     if (slots <= 0) return (size_t) prompt_cache;
-    if (slots == 1) return (size_t) prompt_cache + kSlotCheckpoints;
-    return (size_t) (2 * (uint64_t) prompt_cache + kSlotCheckpoints * (uint64_t) slots);
+    if (slots == 1) return (size_t) prompt_cache + slot_checkpoints(prompt_cache);
+    return (size_t) (2 * (uint64_t) prompt_cache + slot_checkpoints(prompt_cache) * (uint64_t) slots);
 }
 /// The checkpoints every chain of a server holds together (the solo session's and every batch slot's) under a pool of
 /// `pool_bytes`: as many as it fits past the one a save fills before the least recently used leaves, and no more than
