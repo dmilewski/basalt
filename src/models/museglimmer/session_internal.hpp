@@ -190,6 +190,7 @@ public:
     }
     int window_limit(int64_t pos) const override { return max_lookup_window() > kRows ? lookup_limit(pooled_, pos) : 0; }
     bool drafts_in_window() const override { return m_.solo() != nullptr; }
+    int copy_window() const override { return m_.solo() ? kRows : max_window(); }   // no mask rows beside copied drafts
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
