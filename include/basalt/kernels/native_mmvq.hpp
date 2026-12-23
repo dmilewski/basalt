@@ -189,6 +189,10 @@ bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int 
 /// Rank 0 writes [0..r0) directly into a [ncols][n_vocab] output buffer.
 void native_mxfp8_mmvq_strided(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y,
                                int ncols, void* stream);
+/// Only some rows: column c's rows ids[c * cap .. + min(count[c], cap)) (device arrays, a row at most once), written to
+/// y[c * n_out + row]: the bits native_mxfp8_mmvq writes there. The other rows of y are left as they are. cap a multiple of 16.
+void native_mxfp8_mmvq_picked(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const int32_t* ids,
+                            const int32_t* count, int cap, void* stream);
 /// Two equal-shape MXFP8 matrices sharing one Q8_1 activation buffer in one launch: each output is bitwise equal to its
 /// own native_mxfp8_mmvq call.
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
