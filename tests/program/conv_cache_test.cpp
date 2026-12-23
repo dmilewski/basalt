@@ -152,14 +152,14 @@ int run_conv_cache_test() {
         const uint64_t mib = 1ull << 20;
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 64) == 31, "a 4 GiB pool of 128 MiB checkpoints: 32 fit, one for the save");
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 0) == 6, "one chain: never past --prompt-cache");
-        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 1) == 9, "one slot: the solo chain and slot 0's three, no chain set aside");
-        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 18, "two slots: two chains of --prompt-cache, three per slot");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 1) == 12, "one slot: the solo chain and slot 0's as many, no chain set aside");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 24, "two slots: two chains of --prompt-cache, as many per slot");
         check(slot_checkpoints(1) == 3 && slot_checkpoints(6) == 6 && slot_checkpoints(12) == 12,
               "a slot keeps at least three checkpoints, and up to --prompt-cache");
-        check(pool_most(6, 0) == 6 && pool_most(6, 1) == 9 && pool_most(6, 2) == 18 && pool_most(0, 1) == 0,
-              "the chains' pool bound stays unchanged for default two-slot startup");
+        check(pool_most(6, 0) == 6 && pool_most(6, 1) == 12 && pool_most(6, 2) == 24 && pool_most(1, 2) == 8 && pool_most(0, 1) == 0,
+              "the chains' limit: more slots never hold fewer");
         check(pool_checkpoints(200 * mib, 128 * mib, 6, 8) == 0, "a pool of fewer than two checkpoints: 0");
-        check(pool_checkpoints(0, 0, 6, 4) == 24, "checkpoints of no bytes: the chains' own limit");
+        check(pool_checkpoints(0, 0, 6, 4) == 36, "checkpoints of no bytes: the chains' own limit");
         check(pool_checkpoints(4096 * mib, 128 * mib, 0, 4) == 0, "--prompt-cache 0: none");
     }
     {
@@ -196,12 +196,12 @@ int run_conv_cache_test() {
               "a smaller active pool can fill with roots; solo and disabled pools stay quiet");
     }
     {
-        // Default two-slot pool bound (18 checkpoints for prompt-cache 6) stays unchanged, while a slot uses spare
+        // A two-slot pool (24 checkpoints for prompt-cache 6) holds what every slot may keep, and a slot uses spare
         // capacity up to slot_checkpoints(6) so shortening an older message still finds an earlier turn checkpoint.
         const uint64_t mib = 1ull << 20;
         const size_t pool_cap = pool_checkpoints(4096 * mib, 41 * mib, 6, 2);
         const size_t per_slot = slot_checkpoints(6);
-        check(pool_cap == 18 && per_slot == 6, "default two-slot pool stays 18 while a slot may keep up to 6");
+        check(pool_cap == 24 && per_slot == 6, "a two-slot pool has room for the six of every slot");
         std::vector<std::vector<uint64_t>> chains = {{1}, {2}};   // two roots, plenty of spare room inside pool_cap
         uint64_t stamp = 3;
         const auto total = [&] {
