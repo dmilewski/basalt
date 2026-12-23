@@ -130,20 +130,22 @@ __device__ __forceinline__ T mx_input(const T* p) {
 /// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
 /// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
 /// (written at row0 + i as before), each the bits it has in place.
+/// PICKED: its rows are pick[0 .. n_pick), written at their own places.
 /// STAGE = 1 (MXFP8, 16 rows, non-gather, non-paired): stages the first iteration's read-only weight loads before
 /// pdl_wait() using plain __ldg, then consumes them after pdl_wait() before entering the main loop at m = 1.
 /// PK: the activations are the packed records of native_mxfp8_pack_act, read as two 8-byte loads a column tile.
 template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool COHERENT_X = false,
-          int STAGE = 0, bool PAIRS = false, bool PK = false>
+          int STAGE = 0, bool PAIRS = false, bool PK = false, bool PICKED = false>
 __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* x_base,
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
-                                              const int* __restrict__ gather = nullptr) {
+                                              const int* __restrict__ gather = nullptr, const int32_t* pick = nullptr,
+                                              int n_pick = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
     static_assert(STAGE == 0 || (STAGE == 1 && TY == 46 && RPB == 16 && !GATHER && !PAIRS));
-    static_assert(!PK || (TY == 46 && !GATHER && !PAIRS && STAGE == 0));
+    static_assert(!PK || (TY == 46 && !GATHER && !PAIRS && !PICKED && STAGE == 0));
 #if __CUDA_ARCH__ >= 900
     constexpr int kStage = STAGE;
 #else
@@ -156,8 +158,9 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
     const int wp_lo = wp & 7, wp_hi = wp >> 3;
     const int nb = n_in / 32;
     const int64_t rb = row_bytes<TY>(n_in);
-    const uint8_t* wra = w_base + (int64_t) (GATHER ? gather[row0 + g] : row0 + g) * rb;
-    const uint8_t* wrb = GATHER ? w_base + (int64_t) gather[row0 + 8 + g] * rb : wra + 8 * rb;
+    const uint8_t* wra = w_base + (int64_t) (PICKED ? pick[g < n_pick ? g : 0] : GATHER ? gather[row0 + g] : row0 + g) * rb;
+    const uint8_t* wrb = PICKED ? w_base + (int64_t) pick[g + 8 < n_pick ? g + 8 : 0] * rb
+                                : GATHER ? w_base + (int64_t) gather[row0 + 8 + g] * rb : wra + 8 * rb;
     // the thread's activation columns: B fragment column 8 ct + g, C fragment columns 8 ct + 2 t and the next
     const uint32_t* xg[CT];
     const uint32_t* x0[CT];
@@ -393,6 +396,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
         for (int idx = tid; idx < 8 * RPB; idx += kThreads) {
             const int row = idx & (RPB - 1), col = idx / RPB;
             if (col0 + 8 * ct + col >= ncols) continue;
+            if (PICKED && row >= n_pick) continue;
             const float* p = s_part + (col * RPB + row) * (WPB + 1);
             float wv[8];
 #pragma unroll
@@ -409,7 +413,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             }
             const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
             const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
-            y_base[(int64_t) (col0 + 8 * ct + col) * y_col_stride + row0 + row] = __fadd_rn(r0, r1);
+            y_base[(int64_t) (col0 + 8 * ct + col) * y_col_stride + (PICKED ? pick[row] : row0 + row)] = __fadd_rn(r0, r1);
         }
     }
 #else
@@ -549,6 +553,19 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     mx_mmvq_stage<46, 1, 16, false, 16, true>(W, X + (int64_t) c * x_col_words, Y + (int64_t) c * cap, n_in, 1,
                                               x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
+}
+
+/// Column blockIdx.y's picked MXFP8 rows ids[c][16 blockIdx.x ..], up to count[c] of them.
+__global__ void __launch_bounds__(256) mx_mmvq_picked_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                           float* __restrict__ Y, int n_in, int n_out,
+                                                           const int32_t* __restrict__ ids, const int32_t* __restrict__ count,
+                                                           int cap) {
+    const int c = blockIdx.y, from = blockIdx.x * kRowsPerBlock, n = min(count[c], cap) - from;
+    if (n <= 0) return;
+    __shared__ float s_part[8 * 16 * 9];
+    const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
+    mx_mmvq_stage<46, 1, 8, false, 16, false, false, 0, false, false, true>(W, X + c * x_col_words, Y + (int64_t) c * n_out, n_in, 1, x_col_words, n_out, 0, 0,
+                                             (int) threadIdx.x, s_part, nullptr, ids + (int64_t) c * cap + from, min(n, kRowsPerBlock));
 }
 
 template <int TY>
@@ -872,6 +889,17 @@ void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
 void native_mxfp8_mmvq_strided(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y,
                                int ncols, void* stream) {
     launch<46>(weights, x_q8_1, y, n_in, n_out, ld_y, ncols, stream);
+}
+
+void native_mxfp8_mmvq_picked(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const int32_t* ids,
+                            const int32_t* count, int cap, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || ncols <= 0 || cap <= 0 || cap % kRowsPerBlock != 0)
+        throw std::invalid_argument("native MXFP8 MMVQ of picked rows: shape");
+    const dim3 grid((unsigned) (cap / kRowsPerBlock), (unsigned) ncols);
+    mx_mmvq_picked_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(weights), static_cast<const uint32_t*>(x_q8_1), y, n_in, n_out, ids, count, cap);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 MMVQ of picked rows: ") + cudaGetErrorString(e));
 }
 
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
