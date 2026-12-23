@@ -618,7 +618,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;
-    step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+    step({m_.readout(), m_.output_norm(), hn, vhead && head > 0 ? w.xq : nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
@@ -631,9 +631,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         mx8(w, m_.head(), x, head, logits_);
         return;
     }
-    bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
-    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
-                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+    head_screen(m_.head().w, m_.vproxy(), (int) m_.head().rows, E, static_cast<const uint8_t*>(w.xq) + (size_t) (rows - head) * (E / 32) * 36,
+                head, logits_, m_.vhead_scratch(), stream_);
 }
 
 bool Session::ensure_exact_logits(std::string& err) {

@@ -119,9 +119,9 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
 
 uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
                      int expert_cache, uint64_t free, uint64_t reserve) {
-    if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, g.n_vocab, 1)) return 0;
+    if (experts.empty() || g.n_vocab % 256 || g.n_embd % 128) return 0;
     const uint64_t slot = sizing.slot, layers = experts.size();
-    const uint64_t bytes = basalt::kernels::mx_vproxy_bytes(g.n_embd, g.n_vocab) + basalt::kernels::mx_vhead_scratch_bytes();
+    const uint64_t bytes = head_screen_bytes((int) g.n_vocab, (int) g.n_embd) + head_screen_scratch_bytes((int) g.n_embd);
     uint64_t room = sizing.need + (uint64_t) g.n_used * layers * slot;   // the fewest slots the tier opens with
     if (expert_cache > 0) {   // a given count, with what the tier keeps free beside homes (the larger of its reserves)
         const uint64_t n = std::min<uint64_t>((uint64_t) expert_cache / layers, (uint64_t) g.n_expert);
@@ -591,11 +591,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
-    // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
+    // the verify head's 2-bit copy (head_screen), before the tier takes the card
     if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
-        const size_t pb = basalt::kernels::mx_vproxy_bytes((int) E, V);
+        const size_t pb = head_screen_bytes((int) V, (int) E);
         vproxy_[0] = static_cast<uint8_t*>(device_buf(pb));
-        vhead_scr_ = vproxy_[0] ? device_buf(basalt::kernels::mx_vhead_scratch_bytes()) : nullptr;
+        vhead_scr_ = vproxy_[0] ? device_buf(head_screen_scratch_bytes((int) E)) : nullptr;
         if (!vhead_scr_) return fail("the verify head's 2-bit copy: " + std::to_string(pb >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) V, (double) pb / (double) kMiB);
     }
@@ -786,9 +786,12 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
     if (vproxy_[0]) {
-        const bool zeroed = cudaMemset(vhead_scr_, 0, basalt::kernels::mx_vhead_scratch_bytes()) == cudaSuccess;
-        basalt::kernels::mx_vproxy_pack(head_[0].w, (int) pack_.geo.n_embd, head_[0].rows, vproxy_[0], nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess || !zeroed) return {model::Status::Error, "mistral5: the verify head's copy failed"};
+        try {
+            head_screen_build(head_[0].w, (int) head_[0].rows, (int) pack_.geo.n_embd, output_norm_[0], vproxy_[0], nullptr);
+        } catch (const std::exception& e) {
+            return {model::Status::Error, e.what()};
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the verify head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
