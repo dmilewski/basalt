@@ -134,19 +134,24 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
         const bool to_depth = want && !(last && r.logits) && no_modifiers && r.sampling != nullptr && r.sampling->top_k <= 0 &&
                               r.sampling->top_p == 1.0f && r.sampling->min_keep <= 1 && r.sampling->min_p <= 1.0f &&
-                              r.sampling->min_p >= std::exp(-kVheadDepth) && r.sampling->tfs_z <= 0.0f &&
+                              r.sampling->min_p >= kHeadScreenMinP && r.sampling->tfs_z <= 0.0f &&
                               (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
                               r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
                               r.sampling->dyna_low == r.sampling->dyna_high;
-        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
+        const int vhead = m_.vproxy() && head > 0 && head <= kHeadScreenRows && (want_greedy_only || to_depth) ? 1 : 0;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
+        int32_t* near_top = pick_h_ + kRows;   // each row's count of tokens near its best, past the picks of kHeadScreenRows rows
+        if (vhead && cudaMemcpyAsync(near_top, m_.vhead_scratch(), (size_t) head * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the head failed"};
         bool compact = false;
         const int32_t* p = draw(r, t0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
-        if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
+        const bool wide = vhead && std::any_of(near_top, near_top + head, [](int32_t c) { return c < 1 || c > kHeadScreenCap; });
+        if (wide && !ensure_exact_logits(err)) return {model::Status::Error, "mistral5: " + err};   // too many tokens near the top
+        if (wide || (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; }))) {
             p = draw(r, t0, head, stream_, err, nullptr);
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
