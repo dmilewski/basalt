@@ -5,6 +5,8 @@
 #include "basalt/program/conv_cache.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -194,15 +196,19 @@ int64_t media_prefix_boundary(const std::vector<ImageKey>& imgs, int64_t floor, 
     return at > floor && at < below ? at : -1;
 }
 
-/// Where a text read of [at, end) also stops for a stride checkpoint: the deepest `most` multiples of `stride`,
-/// ascending. Multiples of the position, not of the read's start, so a prompt resumed at one stops where its fresh read
+/// Where a text read of [at, end) also stops for a stride checkpoint: at most `most` multiples of `stride`, the deepest four,
+/// then four of twice the stride, and so on: close together near the end, where a client changes most, and sixteen reach
+/// 60 strides back. Ascending. Multiples of the position, not of the read's start, so a prompt resumed at one stops where its fresh read
 /// does. None within half a stride of either end of the read or of the root at `root` (-1: none).
 inline std::vector<int64_t> stride_stops(int64_t at, int64_t end, int64_t root, int64_t stride, size_t most) {
     std::vector<int64_t> out;
     if (stride <= 0 || stride > end) return out;
     const int64_t half = stride / 2 + stride % 2;
-    for (int64_t p = (end - half) / stride * stride; p > 0 && p - at >= half && out.size() < most; p -= stride)
-        if (root < 0 || std::max(p, root) - std::min(p, root) >= half) out.push_back(p);
+    for (int64_t p = (end - half) / stride * stride; p > 0 && p - at >= half && out.size() < most; p = (p - 1) / stride * stride)
+        if (root < 0 || std::max(p, root) - std::min(p, root) >= half) {
+            out.push_back(p);
+            if (out.size() % 4 == 0 && stride <= INT64_MAX / 2) stride *= 2;
+        }
     std::reverse(out.begin(), out.end());
     return out;
 }
@@ -287,16 +293,44 @@ struct StridesAside {
     }
 };
 
-/// The stride a chain drops once it holds more than conv_cache::kStrides: its shallowest; checks.size() for none.
+/// A turn end that has to leave its chain stays as a stride when none, nor the root, lies within half of `every` tokens of it:
+/// a conversation that grew by short turns, with no long read, holds points along its length too. False: it leaves.
+template <class Checkpoint>
+bool keep_as_stride(std::vector<Checkpoint>& checks, size_t i, int64_t every) {
+    if (every <= 0 || i >= checks.size() || is_stride(checks[i])) return false;
+    const size_t root = checkpoint_root(checks);
+    const int64_t at = (int64_t) checks[i].ids.size();
+    if (root == i) return false;
+    for (size_t k = 0; k < checks.size(); ++k)
+        if (k != i && (k == root || is_stride(checks[k])) && std::abs((int64_t) checks[k].ids.size() - at) < every / 2) return false;
+    checks[i].source = basalt::core::ConversationCheckpoint::kPeriodic;
+    checks[i].anchor = false;
+    return true;
+}
+
+/// The stride a chain drops once it holds more than conv_cache::kStrides: the one whose neighbours lie closest together for
+/// its distance from the chain's end, so that they stay spread as stride_stops lays them; checks.size() for none.
 template <class Checkpoint>
 size_t chain_stride_victim(const std::vector<Checkpoint>& checks) {
-    size_t held = 0, victim = checks.size();
-    for (size_t i = 0; i < checks.size(); ++i)
-        if (is_stride(checks[i])) {
-            ++held;
-            if (victim == checks.size() || checks[i].ids.size() < checks[victim].ids.size()) victim = i;
-        }
-    return held > basalt::program::conv_cache::kStrides ? victim : checks.size();
+    std::vector<size_t> held;
+    size_t end = 0, root = SIZE_MAX;
+    for (size_t i = 0; i < checks.size(); ++i) {
+        end = std::max(end, checks[i].ids.size());
+        if (is_stride(checks[i])) held.push_back(i);
+        else root = std::min(root, checks[i].ids.size());
+    }
+    if (held.size() <= basalt::program::conv_cache::kStrides) return checks.size();
+    std::stable_sort(held.begin(), held.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+    size_t victim = held.front();
+    double least = INFINITY;
+    for (size_t k = 0; k < held.size(); ++k) {
+        const size_t at = checks[held[k]].ids.size();
+        const size_t before = k > 0 ? checks[held[k - 1]].ids.size() : std::min(root, at) == at ? 0 : root;
+        const size_t after = k + 1 < held.size() ? checks[held[k + 1]].ids.size() : end;
+        const double room = (double) (after - before) / (double) (end - at + 1);
+        if (room < least) least = room, victim = held[k];
+    }
+    return victim;
 }
 
 /// The stride the shared pool drops before any root or turn end: the least recently used of every chain's, as
@@ -338,7 +372,7 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 }
 
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
-/// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
+/// which other requests may share) and its longest ones, `held` in all (conv_cache::slot_checkpoints: its next turn, and the
 /// turn before it, where the next turn resumes when a side request ran in between), and the anchor (one more), where
 /// the next user turn resumes after tool calls whose reasoning its history drops.  Includes a checkpoint whose length
 /// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
@@ -348,7 +382,8 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 /// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1) {
+                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1,
+                             size_t held = basalt::program::conv_cache::kSlotCheckpoints) {
     std::vector<size_t> on, strides;   // the checkpoints on live's path, the strides apart
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
@@ -361,7 +396,7 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     std::stable_sort(strides.begin(), strides.end(), shorter);
     // the root and the longest ones; with an anchor past the root, one more
     const bool anchored = !on.empty() && std::any_of(on.begin() + 1, on.end(), [&](size_t i) { return checks[i].anchor; });
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (anchored ? 1 : 0);
+    const size_t most = held + (anchored ? 1 : 0);
     std::vector<size_t> keep;
     if (!on.empty()) {
         keep.push_back(on.front());

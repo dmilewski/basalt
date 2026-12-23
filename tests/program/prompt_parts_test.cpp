@@ -802,6 +802,8 @@ int run_prompt_parts_test() {
         check(stride_stops(0, 104310, -1, 0, 4).empty() && stride_stops(200, 100, -1, kEvery, 4).empty() &&
                   stride_stops(0, 0, -1, kEvery, 4).empty(), "off, or nothing to read: none");
         check(stride_stops(0, 1000, -1, 1, 2) == V({998, 999}), "a stride of one");
+        check(stride_stops(0, 100000, -1, 1000, 10) == V({80000, 84000, 88000, 90000, 92000, 94000, 96000, 97000, 98000, 99000}),
+              "more than four: wider apart further back");
         check(stride_stops(0, 1000, -1, INT64_MAX, 4).empty() && stride_stops(0, INT64_MAX, -1, INT64_MAX, 4).empty(),
               "the largest stride overflows nothing");
     }
@@ -823,12 +825,20 @@ int run_prompt_parts_test() {
         using L = std::vector<size_t>;
         const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
         const auto P = Ck::kPeriodic, T = Ck::kTurnEnd, R = Ck::kRoot;
-        std::vector<Ck> chain{ck(10, R), ck(20, T), ck(30, T), ck(40, P), ck(50, P), ck(60, P), ck(70, P), ck(80, P), ck(90, T)}, kept;
-        check(chain_stride_victim(chain) == 3, "a chain past its strides drops the shallowest");
-        select_slot_checkpoints(chain, std::vector<int32_t>(95, 1), same, kept);
-        check(lens(kept) == L({10, 30, 50, 60, 70, 80, 90}) && lens(chain) == L({20, 40}),
-              "a slot keeps its root and two latest turn ends as without strides, and the four deepest strides");
-        check(chain_stride_victim(kept) == kept.size(), "four strides are no more than a chain holds");
+        constexpr int kMost = (int) basalt::program::conv_cache::kStrides;
+        std::vector<Ck> chain{ck(10, R), ck(20, T), ck(30, T)}, kept;
+        L held{10, 30};
+        for (int i = 0; i <= kMost; ++i) {   // one more than a chain holds
+            chain.push_back(ck(40 + 10 * i, P));
+            if (i > 0) held.push_back((size_t) (40 + 10 * i));
+        }
+        chain.push_back(ck(990, T));
+        held.push_back(990);
+        check(chain_stride_victim(chain) == 4, "a chain past its strides thins them where they lie closest for their distance from the end");
+        select_slot_checkpoints(chain, std::vector<int32_t>(995, 1), same, kept);
+        check(lens(kept) == held && lens(chain) == L({20, 40}),
+              "a slot keeps its root and two latest turn ends as without strides, and the deepest strides");
+        check(chain_stride_victim(kept) == kept.size(), "those strides are no more than a chain holds");
         check(slot_checkpoint_victim(kept) == 1, "turn ends rotate past the strides");
         std::vector<Ck> headless{ck(40, P), ck(50, P), ck(90, T), ck(95, T)};
         check(slot_checkpoint_victim(headless) == 3, "no root: the shortest turn end stands for it, not a stride");
@@ -837,6 +847,13 @@ int run_prompt_parts_test() {
         select_slot_checkpoints(cut, std::vector<int32_t>(45, 1), same, kept);
         check(lens(kept) == L({10, 40}), "a stride past the slot's tokens is not kept");
 
+        std::vector<Ck> turns6{ck(10, R), ck(20, T), ck(30, T), ck(40, T), ck(50, T), ck(60, T)}, five;
+        select_slot_checkpoints(turns6, std::vector<int32_t>(95, 1), same, five, -1, -1, 5);
+        check(lens(five) == L({10, 30, 40, 50, 60}), "a larger --prompt-cache: as many turn ends stay in the slot");
+        std::vector<Ck> grown{ck(10, R), ck(100, T), ck(110, T), ck(120, T)};
+        check(!keep_as_stride(grown, 1, 0) && !keep_as_stride(grown, 0, 50) && keep_as_stride(grown, 1, 50) && is_stride(grown[1]),
+              "a turn end that leaves stays as a stride where the chain holds none near it; never the root, never without strides");
+        check(!keep_as_stride(grown, 2, 50) && !is_stride(grown[2]), "one beside a stride leaves");
         kept.clear();
         std::vector<Ck> bare{ck(40, P), ck(50, P)};
         select_slot_checkpoints(bare, std::vector<int32_t>(95, 1), same, kept);
