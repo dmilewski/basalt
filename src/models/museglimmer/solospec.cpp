@@ -9,8 +9,10 @@
 #include "basalt/log.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <random>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -27,6 +29,9 @@ uint16_t f32_to_bf16(float x) {   // to nearest, ties to even
 }
 
 }  // namespace
+
+constexpr float kSoloPairWeight = 0.4f;   // the pair counts beside a mask row's own chances
+constexpr float kSoloSharp = 0.7f;        // drawn drafts: at this part of the reply's temperature
 
 static int g_solo_depth = 0;
 int solo_depth() { return g_solo_depth; }
@@ -80,6 +85,24 @@ bool MuseGlimmerModel::load_solo(const std::string& pack_path, std::string& err)
         weight_bytes_ += per * g.n_layers * 2;
         basalt::log::info("basalt museglimmer", "drafter: SoloSpec, %d drafts a window, %.2f GiB on the card", w->depth,
                           (double) (per * g.n_layers * 2) / (double) (1ull << 30));
+        const std::filesystem::path pairs = std::filesystem::path(p8).parent_path() / kSoloPairsFile;
+        if (std::filesystem::exists(pairs)) {
+            if (!w->pairs.read(pairs, g.n_vocab)) throw std::runtime_error(std::string(kSoloPairsFile) + " is not a pair table of this vocabulary");
+            basalt::log::info("basalt museglimmer", "drafter: %zu token pairs reorder the drafts", w->pairs.second.size());
+        }
+        const std::filesystem::path head = std::filesystem::path(p8).parent_path() / kSoloHeadFile;
+        if (!w->pairs.empty() && std::filesystem::exists(head)) {
+            if (!w->head.read(head, g.n_vocab) || w->head.width != E) throw std::runtime_error(std::string(kSoloHeadFile) + " is not a head for this model");
+            const std::vector<float> ones((size_t) E, 1.f);
+            const size_t n = w->head.state.size() * 2;
+            uint8_t* at = (uint8_t*) device_buf(n + (size_t) E * 4);
+            if (!at || core::device_copy(at, w->head.state.data(), n, cudaMemcpyHostToDevice) != cudaSuccess ||
+                core::device_copy(at + n, ones.data(), (size_t) E * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                throw std::runtime_error("no room for the head");
+            w->head_state = (const uint16_t*) at, w->ones = (const float*) (at + n);
+            w->head.state = {}, weight_bytes_ += n + (size_t) E * 4;
+            basalt::log::info("basalt museglimmer", "drafter: a trained head (rank %d) reorders the drafts", w->head.rank);
+        }
         solo_ = std::move(w);
     } catch (const std::exception& e) {
         cudaGetLastError();
@@ -92,11 +115,20 @@ bool MuseGlimmerModel::load_solo(const std::string& pack_path, std::string& err)
 bool Session::solo_init() {
     if (!m_.solo()) return true;
     bool ok = true;
-    solo_ids_ = (int32_t*) alloc(kRows * 4, ok), solo_p_ = (float*) alloc(kRows * 4, ok);
+    constexpr size_t kIds = kSoloDepth * (1 + kSoloDraw), kQ = kSoloDepth * kSoloDraw;
+    solo_ids_ = (int32_t*) alloc((kIds + kRows) * 4, ok), solo_q_ = (float*) alloc(kQ * 4, ok);
     void* h = nullptr;
-    if (!ok || cudaMallocHost(&h, (size_t) kRows * 8) != cudaSuccess) return false;
+    if (!ok || cudaMemset(solo_ids_, 0, (kIds + kRows) * 4) != cudaSuccess ||
+        cudaMallocHost(&h, (kIds + kQ + (size_t) kRows * bk::kLogprobStride) * 4) != cudaSuccess) return false;
     pinned_.push_back(h);
-    solo_ids_h_ = (int32_t*) h, solo_p_h_ = (float*) h + kRows;
+    if (const SoloHead& hd = m_.solo()->head; !hd.empty()) {
+        const size_t n = (size_t) kRows * 2 * hd.rank * 4;
+        void* s = nullptr;
+        solo_st_ = (float*) alloc(n, ok);
+        if (!ok || cudaMallocHost(&s, n) != cudaSuccess) return false;
+        pinned_.push_back(s), solo_st_h_ = (float*) s;
+    }
+    solo_ids_h_ = (int32_t*) h, solo_q_h_ = (float*) h + kIds, solo_lp_h_ = solo_q_h_ + kQ;
     if (cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) return false;
     pinned_.push_back(tree_h_);
     return true;
@@ -151,20 +183,35 @@ bool Session::solo_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = V;
+    // drawn drafts are kept each by min(1, p / q) (sampler.hpp): the reply's distribution stays the model's
+    bool own = r.drawn_drafts && solo_temp_ > 0.f;
+    for (int t = 1; t < V && own; ++t) own = r.tokens[t] == solo_ids_h_[t - 1];
+    solo_test_ = own ? V - 1 : 0;
+    if (own) {
+        cudaMemcpyAsync(solo_ids_, solo_ids_h_, kSoloDepth * (1 + kSoloDraw) * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(solo_q_, solo_q_h_, kSoloDepth * kSoloDraw * 4, cudaMemcpyHostToDevice, stream_);
+    }
+    const int32_t* p = draw(r, 0, V, err, stream_);
+    solo_test_ = 0;
     const int n = V + d - 1;   // mask row V predicts the window's own next token: the drafts begin after it
     float* lg = logits_ + (size_t) (V + 1) * g_.n_vocab;
+    float* lp = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     solo_mask(lg, g_.n_vocab, n, kSoloMask, stream_);
-    if (!bk::sample_greedy_top_prob(lg, n, g_.n_vocab, nullptr, solo_ids_, solo_p_, stream_)) {
-        res = {model::Status::Error, "museglimmer: solospec needs a card with thread-block clusters"};
-        return true;
+    if (p) bk::row_logprobs(lg, n, g_.n_vocab, solo_ids_ + kSoloDepth * (1 + kSoloDraw), kSoloBest, lp, lp_, stream_);
+    if (const SoloWeights& s = *m_.solo(); !s.head.empty()) {   // the draft rows' last states, at an rms of 1, into the head's products
+        const int64_t E = g_.n_embd, R2 = 2 * s.head.rank;
+        bk::rms_norm_rows(x_->x + (size_t) (V + 1) * E, s.ones, n, (int) E, 1e-12f, x_->mlp, stream_);
+        bk::bf16_gemv_fp32_mmvf_multi(x_->mlp, E, s.head_state, solo_st_, R2, E, R2, n, stream_);
+        cudaMemcpyAsync(solo_st_h_, solo_st_, (size_t) (n * R2) * 4, cudaMemcpyDeviceToHost, stream_);
     }
-    cudaMemcpyAsync(solo_ids_h_, solo_ids_, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(solo_p_h_, solo_p_, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-    const int32_t* p = draw(r, 0, V, err, stream_);
-    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+    if (!p || cudaMemcpyAsync(solo_lp_h_, lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
+    const bool drawn = r.sampling && r.sampling->draw_drafts && !r.sampling->greedy && r.sampling->temperature > 0.f;
+    solo_temp_ = drawn ? r.sampling->temperature * kSoloSharp : 0.f;
+    solo_seed_ = drawn ? r.sampling->seed : 0;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + V);
     if (r.row_tokens) std::copy(p, p + V, r.row_tokens);
@@ -178,18 +225,65 @@ bool Session::solo_window(const model::DecodeRequest& r, model::Result& res) {
     return true;
 }
 
-// The drafts after `pos`, the position of the last window's pick after its kept rows.
-void Session::solo_begin(int64_t pos) {
+// The drafts after `anchor`, the last window's pick after its kept rows, at `pos`: the mask rows' candidates in turn, each
+// reordered by the token now in front of it, the best taken or, for a sampled request, one drawn.
+void Session::solo_begin(int32_t anchor, int64_t pos) {
     const int64_t a = pos - solo_w0_ - 1;
     solo_n_ = solo_rows_ > 0 && a >= 0 && a < solo_rows_ ? m_.solo()->depth : 0;
-    solo_at_ = (int) a;
+    const SoloPairs& pairs = m_.solo()->pairs;
+    const SoloHead& head = m_.solo()->head;
+    std::mt19937_64 rng(solo_seed_ ^ ((uint64_t) pos * 0x9e3779b97f4a7c15ull));
+    int32_t prev = anchor;
+    for (int i = 0; i < solo_n_; ++i) {
+        const float* row = solo_lp_h_ + (size_t) (a + i) * bk::kLogprobStride + 2;   // (id, log probability), the best first
+        std::pair<float, int32_t> c[kSoloBest];
+        float lp[kSoloBest], gain[kSoloBest], by_head[kSoloBest];
+        int32_t id[kSoloBest];
+        const bool trained = !head.empty();
+        int n = 0;
+        for (; n < (trained ? kSoloBest / 2 : kSoloBest); ++n) {   // the head knows the best 32
+            std::memcpy(&id[n], row + 2 * n, 4);
+            lp[n] = row[2 * n + 1];
+            if (id[n] < 0 || !std::isfinite(lp[n])) break;
+            gain[n] = pairs.empty() ? 0.f : pairs.gain(prev, id[n]);
+        }
+        if (trained) head.score(i, prev, id, lp, gain, solo_st_h_ + (size_t) (a + i) * 2 * head.rank, n, by_head);
+        for (int k = 0; k < n; ++k) {
+            const float table = lp[k] + kSoloPairWeight * gain[k];
+            c[k] = {trained ? 0.5f * (table + by_head[k]) : table, id[k]};
+        }
+        if (n == 0) {
+            solo_n_ = i;
+            break;
+        }
+        const int m = std::min(n, kSoloDraw);
+        std::partial_sort(c, c + m, c + n, [](const auto& x, const auto& y) { return x.first > y.first; });
+        int pick = 0;
+        if (solo_temp_ > 0.f) {
+            int32_t* ids = solo_ids_h_ + kSoloDepth + i * kSoloDraw;
+            float *q = solo_q_h_ + i * kSoloDraw, sum = 0.f;
+            for (int k = 0; k < kSoloDraw; ++k) {
+                ids[k] = k < m ? c[k].second : -1;
+                q[k] = k < m ? std::exp((c[k].first - c[0].first) / solo_temp_) : 0.f;
+                sum += q[k];
+            }
+            float left = std::uniform_real_distribution<float>(0.f, sum)(rng);
+            for (int k = 0; k < m; ++k) {
+                if (q[k] <= 0.f) break;
+                pick = k;
+                if ((left -= q[k]) < 0.f) break;
+            }
+            for (int k = 0; k < m; ++k) q[k] /= sum;
+        }
+        prev = solo_ids_h_[i] = c[pick].second;
+    }
 }
 
 void Session::solo_end(int32_t* ids, float* conf, int max_n, int& n) {
     n = std::min(solo_n_, max_n);
     // every draft at the chance 2, a tree's mark: the window takes them all (its mask rows, the larger part of its cost, run
     // whatever it verifies)
-    for (int i = 0; i < n; ++i) ids[i] = solo_ids_h_[solo_at_ + i], conf[i] = 2.0f;
+    for (int i = 0; i < n; ++i) ids[i] = solo_ids_h_[i], conf[i] = 2.0f;
     solo_n_ = 0;
 }
 

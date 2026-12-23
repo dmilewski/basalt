@@ -14,7 +14,7 @@ void SessionRequest::decode_state_begin() {
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_lookup_window(), 0);
+    sbuf_.assign((size_t) std::max(max_lookup_window(), rt_.session().copy_window()), 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -62,7 +62,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             return;
         }
     }
-    const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+    const int copied = std::max(most, (int) std::min<int64_t>({(int64_t) rt_.session().copy_window(), room, max_new - produced_n}));
+    const int k = rt_.sfx->propose(copied - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
@@ -70,7 +71,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
     if (pk.lookup) {
-        T = std::min(pk.t, most);
+        T = std::min(pk.t, copied);
         from_sfx = true;
     }
 }

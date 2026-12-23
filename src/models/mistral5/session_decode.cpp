@@ -137,7 +137,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
-        int32_t* near_top = pick_h_ + kSoloRows;   // each row's count of tokens near its best
+        int32_t* near_top = pick_h_ + kRows;   // each row's count of tokens near its best, past the picks of kHeadScreenRows rows
         if (vhead && cudaMemcpyAsync(near_top, m_.vhead_scratch(), (size_t) head * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: the head failed"};
         bool compact = false;

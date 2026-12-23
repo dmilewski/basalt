@@ -186,6 +186,7 @@ public:
     int max_lookup_window() const override {
         return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
     }
+    int copy_window() const override { return m_.slots() == 1 && !m_.tp2() ? w_.R : max_window(); }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;

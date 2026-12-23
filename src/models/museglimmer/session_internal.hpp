@@ -172,6 +172,7 @@ public:
         return kv.growth(pos + 2 * kRows) <= budget ? 2 * kRows : kRows;
     }
     bool drafts_in_window() const override { return m_.solo() != nullptr; }
+    int copy_window() const override { return m_.solo() ? kRows : max_window(); }   // no mask rows beside copied drafts
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
@@ -294,14 +295,21 @@ private:
     void solo_in(Shared& x, int l, int rows, cudaStream_t st);
     void solo_out(Shared& x, int l, int rows, cudaStream_t st);
     bool solo_window(const model::DecodeRequest& r, model::Result& res);   // false: the window runs plain
-    void solo_begin(int64_t pos);
+    void solo_begin(int32_t anchor, int64_t pos);
     void solo_end(int32_t* ids, float* conf, int max_n, int& n);
     int solo_v_ = 0;                         // the running window's verified rows, the mask rows after them (0: no mask rows)
     int64_t solo_w0_ = 0;                    // the last window's first position and verified rows (0: it left no drafts)
     int solo_rows_ = 0;
-    int solo_n_ = 0, solo_at_ = 0;           // the drafts solo_begin chose
-    int32_t *solo_ids_ = nullptr, *solo_ids_h_ = nullptr;
-    float *solo_p_ = nullptr, *solo_p_h_ = nullptr;
+    int solo_n_ = 0;                         // the drafts solo_begin chose
+    float* solo_lp_h_ = nullptr;             // the draft rows' candidates (row_logprobs)
+    float *solo_st_ = nullptr, *solo_st_h_ = nullptr;   // ... and their states' products for the head [kRows][2 rank]
+    int32_t* solo_ids_ = nullptr;            // on the card: the drafts, then the tokens each was drawn from [kSoloDepth][kSoloDraw], then kRows zeros
+    float* solo_q_ = nullptr;                // ... and their chances
+    int32_t* solo_ids_h_ = nullptr;
+    float* solo_q_h_ = nullptr;
+    float solo_temp_ = 0.f;                  // the drafts are drawn at this temperature (0: each row's best)
+    uint64_t solo_seed_ = 0;
+    int solo_test_ = 0;                      // the running window's drafts that draw() keeps by their chances
 };
 
 }  // namespace basalt::models::museglimmer

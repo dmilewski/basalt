@@ -7,6 +7,8 @@
 // beside the pack. One session, one card, in place of the pack's DFlash 2 drafter.
 #pragma once
 
+#include "models/museglimmer/solohead.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,6 +18,10 @@ namespace basalt::models::museglimmer {
 constexpr int kSoloDepth = 4;   ///< a window of d + 1 verified rows takes 3 d + 2 of kRows
 constexpr int32_t kSoloMask = 201818;
 constexpr const char* kSoloFile = "Muse-Glimmer-1.5-30B-SoloSpec-F16.gguf";
+constexpr const char* kSoloPairsFile = "Muse-Glimmer-1.5-30B-SoloSpec-pairs.bin";   ///< both optional, beside the adapter
+constexpr const char* kSoloHeadFile = "Muse-Glimmer-1.5-30B-SoloSpec-head.bin";
+constexpr int kSoloBest = 64;   ///< candidates a mask row gives
+constexpr int kSoloDraw = 16;   ///< of them, those a draft is drawn from
 
 /// A layer's pairs, BF16: the q, k and v downs in one [3 kSoloRank][n_embd], their ups in one [kSoloRank][q + k + v outputs]
 struct SoloLayer {
@@ -26,6 +32,10 @@ struct SoloWeights {
     int depth = 0;
     float scale = 1.f;
     std::vector<SoloLayer> layers;
+    SoloPairs pairs;   ///< empty: none
+    SoloHead head;     ///< empty: none; it reads the pairs too
+    const uint16_t* head_state = nullptr;   ///< on the card: SoloHead::state
+    const float* ones = nullptr;            ///< on the card: [n_embd]
 };
 /// The depth --solospec asks for, 0 when it is off.
 int solo_depth();

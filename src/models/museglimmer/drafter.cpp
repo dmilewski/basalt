@@ -115,7 +115,7 @@ void Session::draft_reset(int64_t pos) {
 // One block after `anchor`, the token at `pos`: a pass of one block (batch_draft.cpp).
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (m_.solo()) {
-        solo_begin(pos);
+        solo_begin(anchor, pos);
         return {};
     }
     Session* self = this;
