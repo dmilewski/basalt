@@ -405,6 +405,7 @@ class EngineBatch:
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked, passing
+                            self._prefix_read(held, self.prompt_progress().get("read", 0))
                             if (not asked and can_yield() and not self._ends_soon(reading) and
                                     (passing := self._shorter_waiting(self._unread(reading), pass_room()))):
                                 self._send(f"BYIELD {slot}")
