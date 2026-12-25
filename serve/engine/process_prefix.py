@@ -128,7 +128,7 @@ class EnginePrefixes:
         except ValueError:
             raise EngineError(f"the engine's reply to a shared prompt was not understood: {line}") from None
 
-    def _begin_prefix(self, ids, embeddings, sampling, session, pin_session, expected_gen=None):
+    def _begin_prefix(self, ids, embeddings, sampling, session, pin_session, expected_gen=None, stamps=None):
         minimum = int(self.info.get("prefix_min") or 0)
         key = prefix_key(sampling or {}, embeddings, session, pin_session) if self.batch > 1 and minimum > 0 else None
         # The order of registration is the order of the handles, including a request paused at its first heartbeat.
@@ -144,10 +144,12 @@ class EnginePrefixes:
                     peers = [f for f in flights if f.born == held["gen"] and f.key == key and (f.pending or f.ready)]
                 candidates = [f.handle for f in peers[-(64 + 4 * self.batch):]]
                 heads = self._head(handle, candidates, held["gen"])
+                own = size - self._left_to_read(ids, size, stamps=stamps)   # a conversation's next turn waits for no one's start
                 flight = PrefixFlight(handle, held["gen"], size, key, heads)
                 with self.slot_cv:
                     flight.available = max((min(f.size - 1, size - 1, heads.get(f.handle, 0))
                                             for f in peers if f.ready), default=0)
+                    flight.available = max(flight.available, own)
                     flights.append(flight)
                     held["flight"] = flight
                     self.slot_cv.notify_all()

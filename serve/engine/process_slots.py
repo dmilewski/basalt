@@ -15,6 +15,20 @@ from serve.engine.process_lines import request_err
 SHARED_HEAD_MIN = 1024
 
 
+def common_start(a: str, b: str) -> int:
+    """The characters two texts share from their start (halving, so that megabytes compare in milliseconds)."""
+    lo, hi = 0, min(len(a), len(b))
+    if a[:hi] == b[:hi]:
+        return hi
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 class EngineSlots:
     """ProcessEngine's slot bookkeeping around a batched run."""
 
@@ -197,11 +211,49 @@ class EngineSlots:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
+
+    LEFT_PROMPTS = 16  # conversations that left their slots whose text is kept (the RAM cache may hold them)
+
+    def _left_to_read(self, ids, size: int, covered: int = 0, stamps=None) -> int:
+        """The tokens of a waiting prompt still to read: `size` less the `covered` ones the engine reported. Before it can be
+        asked, an estimate that only orders the line: a later pass of one request finds its own last slot, another prompt
+        the start it shares with the text an idle slot, or a conversation since moved out of one, read last. An unrelated
+        prompt shares next to nothing."""
+        if covered <= 0:
+            text = getattr(ids, "text", None)
+            with self.slot_cv:
+                hint = self.slot_hint(stamps)
+                if hint is not None:
+                    covered = self.slot_held[hint]
+                read = [(*p, self.slot_held[b]) for b, p in getattr(self, "slot_prompt", {}).items()
+                        if not self.slot_busy[b]] if text else []
+                if text:
+                    read += [(old, n, n) for old, n in getattr(self, "left_prompts", ())]
+            for old, n, held in read:
+                covered = max(covered, min(held, n * common_start(text, old) // max(1, len(old))))
+        return max(1, size - covered)
+
+    def _note_prompt(self, slot: int, ids, size: int, stamps=None) -> None:
+        """`slot` is about to read this prompt (caller has not marked it overwritten yet)."""
+        text = getattr(ids, "text", None)
+        with self.slot_cv:
+            last = stamps.get("last_slot") if stamps is not None else None
+            prompts = self.__dict__.setdefault("slot_prompt", {})
+            if not text and last is not None and last[:2] == (slot, self.gen):
+                return                                  # a later pass of one request goes on from its text
+            was = prompts.pop(slot, None)
+            left = self.__dict__.setdefault("left_prompts", [])
+            if text:        # what this prompt goes on from is no longer apart from it
+                left[:] = [p for p in left if common_start(text, p[0]) < 0.9 * len(p[0])]
+                prompts[slot] = (text, size)
+            if was is not None and not (text and common_start(text, was[0]) >= 0.9 * len(was[0])):
+                left.append(was)
+                del left[:-self.LEFT_PROMPTS]
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
-        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read.
+        `after_epoch`: this read gave way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
         entry = [plen, int(after_epoch is not None)]
 
         def shorter() -> bool:      # a much shorter request waits (slot_cv held)
@@ -272,12 +324,16 @@ class EngineSlots:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
-    def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
-        """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
-        will run in, and the one the read waits in if it holds none yet)."""
+    def _shorter_waiting(self, plen: int, room: int | None = None, free: int = 1) -> int:
+        """The shortest waiting read when it is worth giving way to, else 0: under half this length, `free` slots free (the
+        one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
+        within the `room` left (PASS_MIN)."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+            least = min((e[0] for e in self.wait_lens), default=0)
+            if (0 < least * 2 <= plen and sum(1 for b in self.slot_busy if not b) >= free and
+                    (room is None or max(least, self.PASS_MIN) <= room)):
+                return least
+            return 0
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
