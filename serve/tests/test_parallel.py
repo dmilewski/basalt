@@ -436,7 +436,7 @@ class ParallelService(ParallelCase):
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_long_read_gives_way_a_bounded_number_of_times(self):
-        """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
+        """Short requests keep arriving: the read gives way a bounded number of times (PASS_MIN), then runs to the end."""
         self.start(3, nopp=True)
         long_q = "long " * 700
         out, errors = {}, []
@@ -461,7 +461,7 @@ class ParallelService(ParallelCase):
         self.assertEqual([out[f"short {i}"] for i in range(8)], ["ok, done."] * 8)
         yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
         self.assertGreaterEqual(len(yields), 1)
-        self.assertLessEqual(len(yields), ProcessEngine.YIELDS_MAX, yields)
+        self.assertLessEqual(len(yields), max(1, len(long_q) // ProcessEngine.PASS_MIN), yields)
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_read_that_gave_way_finishes_before_another_long_one_starts(self):
