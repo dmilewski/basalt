@@ -198,7 +198,7 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() || m_.solo() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
-    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : m_.solo() ? kRows : max_window(); }
     // A short series can displace a longer exact copy or a full block of neural drafts.
     bool full_series_only() const override { return m_.cut().split(); }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
