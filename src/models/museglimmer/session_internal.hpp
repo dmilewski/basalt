@@ -255,6 +255,7 @@ public:
         return m_.flags().prompt_cache_every > 0 ? m_.flags().prompt_cache_every : 2 * kChunk;
     }
     int prefill_beside_rows() const override { return 1; }
+    bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
