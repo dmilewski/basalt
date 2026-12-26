@@ -26,6 +26,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "basalt/vision/video.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
@@ -39,6 +40,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -70,6 +72,13 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 // The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
 // read beside the batch windows (on the reading thread). One session runs no batch window and reads nothing beside one:
 // it has neither `side` nor the batch logits.
+/// A video whose encode was stopped, for the call that goes on with it: its frames, or the read of them still under way.
+struct HeldVideo {
+    std::string path, err;
+    basalt::vision::Video v;
+    std::future<bool> reading;   // last: its end waits for the read, which writes the others
+};
+
 struct Shared {
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
@@ -93,6 +102,7 @@ struct Shared {
     int tree_rows = kRows;
     model::BatchShared batch;
     unsigned solo_turn = 0;                                              // [solospec] whose turn it is to go without mask rows
+    std::unique_ptr<HeldVideo> video;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
@@ -210,8 +220,9 @@ public:
     model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
                                 const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
     bool batches_images() const override { return true; }
+    bool set_encode_turn(std::function<bool()> turn) override;
     void images_done() override;
-    model::Result encode_video(const std::string& path, double fps, int max_frames,
+    model::Result encode_video(const std::string& path, double fps, int max_frames, int from,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times) override;
     bool reads_video() const override { return m_.encoder().staged(); }
@@ -297,6 +308,7 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
 private:
+    std::function<bool()> encode_turn_;   // set_encode_turn's, while the windows can run beside the encoder
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
                                           int first_patches, int second_patches,

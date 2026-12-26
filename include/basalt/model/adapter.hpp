@@ -677,7 +677,7 @@ public:
     /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
     virtual bool pairs_images() const { return false; }
     /// Several pictures of one request, in order: `done(i, image)` takes each one as encode_image gives it, before a later
-    /// one can fail (false: stop). Only called when batches_images() is true.
+    /// one can fail (false: stop, once those encoded together are given). Only called when batches_images() is true.
     virtual Result encode_images(const std::vector<std::vector<uint8_t>>& files,
                                  const std::function<bool(size_t, ImageEncoding&&)>& done) {
         (void) files; (void) done;
@@ -696,11 +696,12 @@ public:
     /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
     /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
     /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in
-    /// seconds, as the model's prompt writes it) describe what was given.
-    virtual Result encode_video(const std::string& path, double fps, int max_frames,
+    /// seconds, as the model's prompt writes it) describe the whole video. A call that was stopped goes on with the next one of
+    /// the same file, from group `from`; `group({}, 0)` asks between groups' rows, while the file is read, whether to stop.
+    virtual Result encode_video(const std::string& path, double fps, int max_frames, int from,
                                 const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                 ImageGrid& grid, std::vector<double>& times) {
-        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        (void) path; (void) fps; (void) max_frames; (void) from; (void) group; (void) groups; (void) grid; (void) times;
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_video() const { return false; }
@@ -708,6 +709,10 @@ public:
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
+    /// `turn` runs other sessions' decode windows. A model whose windows can run while its encoder holds its room calls it during
+    /// an encode, with the encoder's own work done, and ends the encode when it returns false. Empty: none. False: this model
+    /// calls none, so the windows wait until a picture is done and the encoder's room given back.
+    virtual bool set_encode_turn(std::function<bool()> turn) { (void) turn; return false; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
