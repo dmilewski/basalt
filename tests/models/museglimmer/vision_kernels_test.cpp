@@ -5,6 +5,7 @@
 // step of a double reference. Exits 77 without a GPU.
 #include "models/museglimmer/vision/kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -189,6 +190,96 @@ void pool_case(int gh, int gw, int pool) {
     cudaFree(dx), cudaFree(dw), cudaFree(db), cudaFree(dat), cudaFree(dy);
 }
 
+// launch_attention against softmax(q k^T / sqrt(96)) v in double, for ranges of whole and partial tiles; each range again at
+// another place among other rows gives the same bits.
+void attention_case(const std::vector<int>& lens) {
+    constexpr int heads = 2, D = 96, W = heads * D;
+    std::mt19937 rng(3u + (unsigned) lens.size());
+    std::normal_distribution<float> nd(0.f, 1.f);
+    struct Rows {
+        std::vector<std::vector<uint16_t>> q, k, v;   // [range][len * heads * 96], row major
+    } in;
+    for (int len : lens)
+        for (auto* m : {&in.q, &in.k, &in.v}) {
+            m->emplace_back((size_t) len * W);
+            for (uint16_t& x : m->back()) {
+                const __half h = __float2half_rn((m == &in.v ? 1.f : 1.7f) * nd(rng));
+                std::memcpy(&x, &h, 2);
+            }
+        }
+    const auto run = [&](const std::vector<int>& order) {
+        int n = 0;
+        for (int r : order) n += lens[(size_t) r];
+        std::vector<uint16_t> q((size_t) n * W), k(q.size()), v(q.size());
+        std::vector<AttnBlock> tab;
+        int at = 0;
+        std::vector<int> start(lens.size());
+        for (int r : order) {
+            const int len = lens[(size_t) r];
+            for (int i = 0; i < len; ++i)
+                for (int h = 0; h < heads; ++h)
+                    for (auto [to, from] : {std::pair{&q, &in.q}, std::pair{&k, &in.k}, std::pair{&v, &in.v}})
+                        std::copy_n((*from)[(size_t) r].begin() + ((size_t) i * heads + h) * D, D,
+                                    to->begin() + ((size_t) h * n + at + i) * D);
+            for (int b = 0; b < len; b += 64) tab.push_back({at + b, at + std::min(b + 64, len), at, at + len});
+            start[(size_t) r] = at;
+            at += len;
+        }
+        uint16_t *dq = upload(q), *dk = upload(k), *dv = upload(v);
+        AttnBlock* dt = upload(tab);
+        float* out = nullptr;
+        CU(cudaMalloc(&out, (size_t) n * W * 4));
+        launch_attention(dq, dk, dv, dt, (int) tab.size(), n, heads, out, nullptr);
+        CU(cudaDeviceSynchronize());
+        const std::vector<float> all = download(out, (size_t) n * W);
+        cudaFree(dq), cudaFree(dk), cudaFree(dv), cudaFree(dt), cudaFree(out);
+        std::vector<std::vector<float>> by(lens.size());
+        for (int r : order)
+            by[(size_t) r].assign(all.begin() + (size_t) start[(size_t) r] * W, all.begin() + (size_t) (start[(size_t) r] + lens[(size_t) r]) * W);
+        return by;
+    };
+    std::vector<int> order(lens.size());
+    std::iota(order.begin(), order.end(), 0);
+    const auto a = run(order);
+    std::reverse(order.begin(), order.end());
+    const auto b = run(order);
+    const auto value = [](uint16_t u) {
+        __half h;
+        std::memcpy(&h, &u, 2);
+        return (double) __half2float(h);
+    };
+    double worst = 0, worst_rel = 0;
+    for (size_t r = 0; r < lens.size(); ++r) {
+        const int len = lens[r];
+        for (int i = 0; i < len; i += std::max(1, len / 40))
+            for (int h = 0; h < heads; ++h) {
+                const auto cell = [&](const std::vector<std::vector<uint16_t>>& m, int row, int c) {
+                    return value(m[r][((size_t) row * heads + h) * D + c]);
+                };
+                std::vector<double> s(len), y(D, 0.0);
+                double big = -1e300, sum = 0;
+                for (int j = 0; j < len; ++j) {
+                    double dot = 0;
+                    for (int c = 0; c < D; ++c) dot += cell(in.q, i, c) * cell(in.k, j, c);
+                    big = std::max(big, s[j] = dot / std::sqrt((double) D));
+                }
+                for (double& w : s) sum += w = std::exp(w - big);
+                for (int j = 0; j < len; ++j)
+                    for (int c = 0; c < D; ++c) y[c] += s[j] / sum * cell(in.v, j, c);
+                for (int c = 0; c < D; ++c) {
+                    const double d = std::fabs(y[c] - (double) a[r][((size_t) i * heads + h) * D + c]);
+                    worst = std::isnan(d) ? 1e9 : std::max(worst, d);
+                    worst_rel = std::max(worst_rel, d / std::max(std::fabs(y[c]), 1e-2));
+                }
+            }
+    }
+    char what[200];
+    std::snprintf(what, sizeof what, "attention over %zu ranges: max |diff| %.2e, relative %.2e from the double reference", lens.size(),
+                  worst, worst_rel);
+    check(worst < 5e-3, what);
+    check(a == b, "each range gives the same bits at another place among other rows");
+}
+
 }  // namespace
 
 int main() {
@@ -203,6 +294,8 @@ int main() {
     pool_case(8, 4, 2);    // a video group: 4 x 2 pooled patches, 2 x 1 merged rows
     pool_case(12, 20, 2);
     pool_case(4, 6, 1);    // a picture: no pooling, the shuffle alone
+    attention_case({4, 60, 64, 68, 300});
+    attention_case({1024, 1, 2304});
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
