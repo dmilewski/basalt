@@ -601,6 +601,19 @@ public:
         (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// A request's pictures in order: `done(i, rows, n_rows, grid)` takes each one's rows as encode_image gives them
+    /// (false: stop). A model that encodes several at a time overrides it.
+    virtual Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                 const std::function<bool(size_t, std::vector<float>&&, int, const ImageGrid&)>& done) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            std::vector<float> rows;
+            int n_rows = 0;
+            ImageGrid grid;
+            if (Result r = encode_image(files[i].data(), files[i].size(), rows, n_rows, grid); !r.ok()) return r;
+            if (!done(i, std::move(rows), n_rows, grid)) return {Status::Error, {}};
+        }
+        return {};
+    }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.
