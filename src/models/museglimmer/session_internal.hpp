@@ -340,7 +340,12 @@ public:
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every, g_.chunk); }
-    int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
+    // a chunk's rows come out alike wherever the read is cut on its grid, and a checkpoint is one window of the rings:
+    // without --prompt-cache-every, every chunk
+    int64_t prompt_checkpoint_rows() const override {
+        if (m_.cut().split()) return 0;
+        return m_.flags().prompt_cache_every > 0 ? m_.flags().prompt_cache_every : g_.chunk;
+    }
     int64_t text_turn_cut(int64_t pos) const override {
         return prompt_turn_cut(pos, prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every));
     }
