@@ -247,7 +247,12 @@ public:
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every); }
-    int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
+    // a chunk's rows come out alike wherever the read is cut on its grid, and a checkpoint is one window of the rings:
+    // without --prompt-cache-every, every chunk
+    int64_t prompt_checkpoint_rows() const override {
+        if (m_.cut().split()) return 0;
+        return m_.flags().prompt_cache_every > 0 ? m_.flags().prompt_cache_every : kChunk;
+    }
     int prefill_beside_rows() const override { return 1; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
