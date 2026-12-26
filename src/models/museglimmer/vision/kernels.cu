@@ -177,33 +177,41 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// A full vector for an in-range row, zeros for padding in the last tile.
+__device__ __forceinline__ void copy8(__half* dst, const __half* src, bool valid) {
+    const uint32_t addr = (uint32_t) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 : : "r"(addr), "l"(src), "r"(valid ? 16 : 0) : "memory");
+}
+
 // Flash attention, one head and one block entry (at most 64 queries, 4 warps of 16 rows) over the entry's keys.
+// The queries go to registers before the first keys arrive, so both use one tile of scratch.
 __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, const AttnBlock* __restrict__ tab, int n,
                                                     int heads, float* __restrict__ O, float scale_log2) {
     constexpr int DS = HD + 8, KS = HD / 16, NT = HD / 8, CH = HD / 8;
-    __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
+    __shared__ __align__(16) __half sK[BK * DS], sV[BK * DS];
     const AttnBlock e = tab[blockIdx.x];
     const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, tg = lane & 3;
     const int OW = heads * HD;
     const __half* Qh = Q + (size_t) h * n * HD;
     const __half* Kh = K + (size_t) h * n * HD;
     const __half* Vh = V + (size_t) h * n * HD;
-    const uint4 zero4 = make_uint4(0, 0, 0, 0);
     for (int i = tid; i < BQ * CH; i += 128) {
         const int r = i / CH, c = i % CH;
-        *reinterpret_cast<uint4*>(&sQ[r * DS + c * 8]) =
-            e.q0 + r < e.q1 ? *reinterpret_cast<const uint4*>(Qh + (size_t) (e.q0 + r) * HD + c * 8) : zero4;
+        const bool ok = e.q0 + r < e.q1;
+        copy8(&sK[r * DS + c * 8], ok ? Qh + (size_t) (e.q0 + r) * HD + c * 8 : Qh, ok);
     }
+    asm volatile("cp.async.wait_all;\n" : : : "memory");
     __syncthreads();
     uint32_t qa[KS][4];
     const int r0 = warp * 16 + gq;
 #pragma unroll
     for (int kk = 0; kk < KS; ++kk) {
-        qa[kk][0] = *reinterpret_cast<const uint32_t*>(&sQ[r0 * DS + kk * 16 + tg * 2]);
-        qa[kk][1] = *reinterpret_cast<const uint32_t*>(&sQ[(r0 + 8) * DS + kk * 16 + tg * 2]);
-        qa[kk][2] = *reinterpret_cast<const uint32_t*>(&sQ[r0 * DS + kk * 16 + tg * 2 + 8]);
-        qa[kk][3] = *reinterpret_cast<const uint32_t*>(&sQ[(r0 + 8) * DS + kk * 16 + tg * 2 + 8]);
+        qa[kk][0] = *reinterpret_cast<const uint32_t*>(&sK[r0 * DS + kk * 16 + tg * 2]);
+        qa[kk][1] = *reinterpret_cast<const uint32_t*>(&sK[(r0 + 8) * DS + kk * 16 + tg * 2]);
+        qa[kk][2] = *reinterpret_cast<const uint32_t*>(&sK[r0 * DS + kk * 16 + tg * 2 + 8]);
+        qa[kk][3] = *reinterpret_cast<const uint32_t*>(&sK[(r0 + 8) * DS + kk * 16 + tg * 2 + 8]);
     }
     float o[NT][4];
 #pragma unroll
@@ -215,9 +223,11 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
         for (int i = tid; i < BK * CH; i += 128) {
             const int r = i / CH, c = i % CH;
             const bool ok = k0 + r < e.k1;
-            *reinterpret_cast<uint4*>(&sK[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Kh + (size_t) (k0 + r) * HD + c * 8) : zero4;
-            *reinterpret_cast<uint4*>(&sV[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Vh + (size_t) (k0 + r) * HD + c * 8) : zero4;
+            const size_t at = ok ? (size_t) (k0 + r) * HD + c * 8 : 0;
+            copy8(&sK[r * DS + c * 8], Kh + at, ok);
+            copy8(&sV[r * DS + c * 8], Vh + at, ok);
         }
+        asm volatile("cp.async.wait_all;\n" : : : "memory");
         __syncthreads();
         float s[8][4];
 #pragma unroll

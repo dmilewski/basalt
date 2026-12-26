@@ -264,11 +264,12 @@ bool SessionRuntime::next_batch_window() {
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
+// ENCK is ENC with no file for the rows the media cache takes: the reply's `media=<handle>` stands for them.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
     const bool video = cmd.rfind("ENCV ", 0) == 0;
-    const bool retain = cmd.rfind("ENCM ", 0) == 0;
+    const bool retain = cmd.rfind("ENCM ", 0) == 0, keep = cmd.rfind("ENCK ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
     std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
@@ -364,44 +365,57 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             words.push_back(word);
         }
         if (words.empty() || words.size() % 2 != 0) fail = usage;
-        for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
-            std::vector<uint8_t> bytes;
-            if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
+        const size_t count = words.size() / 2;
+        std::vector<std::vector<uint8_t>> files(fail.empty() ? count : 0);
+        for (size_t i = 0; i < files.size() && fail.empty(); ++i) {
+            if (std::FILE* fi = basalt::platform::open_file_utf8(words[2 * i], "rb")) {
                 uint8_t buf[16384];
                 for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
-                    bytes.insert(bytes.end(), buf, buf + got);
+                    files[i].insert(files[i].end(), buf, buf + got);
                 std::fclose(fi);
             }
-            std::vector<float> rows;
-            int rows_n = 0;
-            basalt::model::ImageGrid grid;
-            const auto te = Clock::now();
-            const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
-            if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
+            if (files[i].empty()) fail = "cannot read the image " + words[2 * i];
+        }
+        size_t kept = 0;   // bytes of this command's rows the media cache holds: past its budget they go to files
+        auto te = Clock::now();
+        const auto put = [&](size_t i, std::vector<float>&& rows, int rows_n, const basalt::model::ImageGrid& grid) {
+            const int ms = ms_since(te);
             if (basalt::core::diagnostics().decode_timing)
-                basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
-                                  i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
-            std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
-            const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
-            const bool ok = fo && write_record(fo, rows, rows_n, grid);
-            if (fo) std::fclose(fo);
-            if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
+                basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms", i + 1, count, grid.nx,
+                                  grid.ny, rows_n, ms);
+            const size_t bytes = rows.size() * sizeof(float);
+            const bool stay = keep && kept + bytes <= media_cache.budget();
+            if (!stay) {
+                const std::string& to = words[2 * i + 1];
+                std::FILE* fo = basalt::platform::open_file_utf8(to, "wb");
+                const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
+                const bool ok = fo && write_record(fo, rows, rows_n, grid);
+                if (fo) std::fclose(fo);
+                if (!ok) { fail = "cannot write " + to + (fo ? "" : " (errno " + std::to_string(we) + ")"); return false; }
+            }
             std::string handle;
-            if (retain) {
+            if (retain || stay) {
                 Block block;
                 block.n_rows = rows_n;
                 block.grid = grid;
-                const int64_t dims[3] = {rows_n, grid.nx, grid.ny};
-                block.hash = fnv1a(dims, sizeof dims);
-                block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
+                if (retain) {   // kept rows are known by the name the server gives them
+                    const int64_t dims[3] = {rows_n, grid.nx, grid.ny};
+                    block.hash = fnv1a(dims, sizeof dims);
+                    block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
+                }
                 block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
                 handle = media_cache.put(std::move(block));
+                kept += bytes;
             }
             const std::string fit = grid.w > 0 && grid.h > 0 ? " fit=" + std::to_string(grid.w) + "x" + std::to_string(grid.h) : "";
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
-        }
+                              std::to_string(ms) + fit + (handle.empty() ? "" : " media=" + handle));
+            te = Clock::now();
+            return true;
+        };
+        if (fail.empty())
+            if (const basalt::model::Result er = session().encode_images(files, put); !er.ok() && fail.empty())
+                fail = er.message.empty() ? "image encoding failed" : er.message;
     }
     session().images_done();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
