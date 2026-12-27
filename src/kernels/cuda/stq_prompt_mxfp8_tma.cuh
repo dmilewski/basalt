@@ -173,30 +173,11 @@ __device__ __forceinline__ void stq_mxfp8_tma_stage(const TmaGemmArgs& p, uint8_
         for (int b = 0; b < kTmHalf && t0 + b < a.M; b += kTmFwht) {
             float v[kTmFwht];
 #pragma unroll
-            for (int j = 0; j < kTmFwht; ++j) {
-                float x = out_sm[(b + j) * kTmBR + grp * 128 + i128];
-#pragma unroll
-                for (int len = 1; len < 32; len <<= 1) {   // fwht128's steps
-                    const float o = __shfl_xor_sync(0xffffffffu, x, len);
-                    x = (i128 & len) ? o - x : x + o;
-                }
-                v[j] = x;
-            }
-#pragma unroll
-            for (int len = 32; len < kHad; len <<= 1) {
-#pragma unroll
-                for (int j = 0; j < kTmFwht; ++j) fw[j * kHad + i128] = v[j];
-                __syncthreads();
-#pragma unroll
-                for (int j = 0; j < kTmFwht; ++j) {
-                    const float o = fw[j * kHad + (i128 ^ len)];
-                    v[j] = (i128 & len) ? o - v[j] : v[j] + o;
-                }
-                __syncthreads();
-            }
+            for (int j = 0; j < kTmFwht; ++j) v[j] = fwht32_in_warp(out_sm[(b + j) * kTmBR + grp * 128 + i128], i128);
+            fwht128_across_warps(v, fw, i128);
 #pragma unroll
             for (int j = 0; j < kTmFwht; ++j)
-                if (live && t0 + b + j < a.M) om[(size_t) (t0 + b + j) * (size_t) a.ld_y] = v[j] * 0.08838834764831845f * sv;
+                if (live && t0 + b + j < a.M) om[(size_t) (t0 + b + j) * (size_t) a.ld_y] = v[j] * kFwht128Scale * sv;
         }
     }
 }
@@ -210,7 +191,8 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __gr
 
 __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
     const float* g_in, const float* u_in, int row0, int strip_rows, int total_rows, int M,
-    float* y_f32, uint16_t* act_h, const uint16_t* down_suh, uint8_t* down_codes, uint8_t* down_scales) {
+    float* y_f32, uint16_t* act_h, const uint16_t* down_suh, uint8_t* down_codes, uint8_t* down_scales,
+    CodeOrder order) {
     constexpr int N = kTokBatch;
     __shared__ float sm[N * kHad];
     alignas(16) __shared__ uint8_t sbuf[N * kQBuf];
@@ -240,5 +222,5 @@ __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
     }
     if (!down_suh) return;
     fwht128_n(v, sm, i128);
-    quant128_mxfp8(v, sbuf, down_codes, down_scales, row, blk, live, total_rows, i128, M);
+    quant128_mxfp8(v, sbuf, down_codes, down_scales, row, blk, live, total_rows, i128, M, order);
 }
