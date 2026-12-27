@@ -189,6 +189,7 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
 int Session::chunk_from() const {
+    if (!m_.tp2() && prompt_->routed_ready()) return kPromptChunkFromRouted;
     return prompt_chunk_from(
         m_.tp2() && !m_.flags().reproducible && m_.tp_experts() && m_.tp_experts()->all_on_card(),
         m_.prompt_peer_windows(), kRows);

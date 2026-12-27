@@ -9,6 +9,9 @@ namespace basalt::models::mistral5 {
 /// A read of more rows than this runs as chunks, a shorter one as decode windows: a chunk copies in every expert the card lacks,
 /// a window computes them where they are.
 inline constexpr int kPromptChunkFrom = 320;
+/// The same where short reads can be routed ones (prompt_routed.cpp): one copies in only a part of its chosen experts, which takes
+/// about as long as 96 rows in windows.
+inline constexpr int kPromptChunkFromRouted = 96;
 /// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
 inline constexpr int kPromptChunkFromPeer = 1024;
 inline constexpr int kPromptPeerMinGpuPercent = 75;
