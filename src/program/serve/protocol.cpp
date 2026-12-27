@@ -501,6 +501,10 @@ int Runtime::init_protocol() {
                 prompt_heads(l);
                 continue;
             }
+            if (l.rfind("ENCSIZE ", 0) == 0) {
+                media_sizes(l);
+                continue;
+            }
             if (l.rfind("PFREE ", 0) == 0) {
                 prompt_free_input(l);
                 continue;
