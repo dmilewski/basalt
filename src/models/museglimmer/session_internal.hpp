@@ -231,6 +231,9 @@ public:
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    int image_tokens(int w, int h) const override {
+        return vision::plan_image(w, h, m_.encoder().geometry().max_image_tokens).cells();
+    }
     model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
                                 const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
     bool batches_images() const override { return true; }
@@ -241,6 +244,7 @@ public:
                                const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times) override;
     bool reads_video() const override { return m_.encoder().staged(); }
+    int video_tokens(const std::string& path, double fps, int max_frames) const override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp

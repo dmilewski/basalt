@@ -84,6 +84,11 @@ struct Video {
 /// video past a guard, or when this process has no FFmpeg; `err` is this call's alone, whatever it held before.
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err);
 
+/// The two-frame groups read_video would make of the video at `path`, and their canvas, without decoding it: as stored, so a
+/// clip that lies on its side has the canvas's sides swapped, and one whose frames end before its length makes fewer. 0
+/// when the file does not say how many frames it has or cannot be read.
+int video_groups(const std::string& path, const VideoOptions& o, Size& canvas);
+
 /// The sampled frames resized to `canvas` from decoded frames: the step `read_video` takes per frame, for callers that
 /// decoded elsewhere.
 Image video_frame_to_canvas(const Image& frame, Size canvas);

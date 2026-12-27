@@ -66,7 +66,10 @@ Protocol (one line each):
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
     `INFO encode_yields=1`: after `EYIELD` an encode may end early with `ENC YIELDED <n>`, `n` the images answered or the
-    video's groups written so far. The server asks for the other images, or for the same video with `from=<n>`.
+    video's groups written so far. The server asks for the other images, or for the same video with `from=<n>`. Such
+    an engine also says `ENC LEFT <n>`, the prompt tokens still to encode, before the first image or group and after each
+    one, when it knows them. `ENCSIZE <image> ...`, or `ENCSIZE ENCV ...` for a video, answered at once also during a
+    request: `ENCSIZE <n> ...`, the prompt tokens each image or the video makes, 0 for one it cannot tell.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
 """
 from __future__ import annotations

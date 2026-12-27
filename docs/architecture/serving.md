@@ -15,6 +15,7 @@ pays no indirect call. `Flow::next` returns to command dispatch; `Flow::error` e
 | Prompt limits | `request_image.cpp` |
 | Which source holds the prompt's start, and the model's own pieces for the same bytes | `request_restore.cpp`, `prefix_anchor.hpp` |
 | Prompts held by handle and what each slot holds of them | `prompt_handles.cpp` |
+| What pictures and videos weigh in the waiting line | `media_size.cpp` |
 | Sampling setup, turn and root parts | `request_prefill.cpp` |
 | The window's order | `decode_loop.hpp`, `reply_rows.hpp` |
 | The batch slots' rounds: windows, shared rows, groups, accept, drafts | `batch_round.cpp`, `batch_plan.hpp` |
@@ -175,6 +176,11 @@ Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long
 tokens, and sends `EYIELD` when a request under half of that waits. The engine ends the encode with the pictures or video
 groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
 frames stay in RAM until its encode goes on.
+
+Pictures and videos weigh the prompt tokens they make: the server asks before they take their place in the line (`ENCSIZE`),
+and the engine answers from the files' headers, by the model's `image_tokens` and `video_tokens`. During an encode it says what
+is left (`ENC LEFT <n>`). A picture it cannot tell weighs 2,048 tokens. A video that does not say how many frames it has, as a
+browser's recording, weighs 32,768 until they are decoded.
 
 ### Image embedding handles
 

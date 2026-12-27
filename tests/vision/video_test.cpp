@@ -318,6 +318,20 @@ void fixture(const std::string& clip) {
     for (int c = 0; c < 3; ++c) close &= std::llabs(got[c] - want[c]) <= px / 50;
     check(close, "the decoded pixels are the reference's (channel sums " + std::to_string(got[0]) + "," +
                      std::to_string(got[1]) + "," + std::to_string(got[2]) + ")");
+    // what the file says before it is decoded: the same groups and canvas, none for a recording without a frame count
+    const std::string beside = clip.substr(0, clip.find_last_of("/\\") + 1);
+    for (const std::string& name : {clip, beside + "uneven.mp4"}) {   // the second loses samples past its last frame
+        Video read;
+        Size canvas;
+        const int groups = video_groups(name, VideoOptions{}, canvas);
+        const bool decodes = read_video(name, VideoOptions{}, read, err);
+        check(decodes && canvas == read.canvas && (name == clip ? groups == read.groups() : groups >= read.groups()),
+              std::to_string(groups) + " groups of " + std::to_string(canvas.w) + "x" + std::to_string(canvas.h) +
+                  " known before decoding, " + std::to_string(read.groups()) + " after");
+    }
+    Size none;
+    check(video_groups(beside + "recording.webm", VideoOptions{}, none) == 0 && video_groups(clip + ".missing", VideoOptions{}, none) == 0,
+          "a recording without a frame count, or a missing file, is not known before decoding");
     Video bad;
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
     check(read_video(clip, VideoOptions{}, v, err) && v.groups() == 3 && err.empty(), "the clip decodes after a refusal left its reason");
