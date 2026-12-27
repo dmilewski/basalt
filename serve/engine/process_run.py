@@ -142,7 +142,7 @@ class EngineRun:
                     if self.on_left is not None:
                         self.on_left(line)
                     continue
-                if line.startswith(("PROMPT ", "PHEAD ")):  # input-thread answers, for whoever sent them
+                if line.startswith(("PROMPT ", "PHEAD ", "ENCSIZE")):   # input-thread answers, for whoever sent them
                     prompt_q.put(line)
                     continue
                 if line.startswith("WAIT "):                # bounded heartbeat: the scheduler waits for room, not hung
