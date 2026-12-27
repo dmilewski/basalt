@@ -127,6 +127,8 @@ public:
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
+    /// The routed reads' room is open: a short read can be one.
+    bool routed_ready() const { return acts_ != nullptr; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
     /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
     bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_ && !routed_; }
