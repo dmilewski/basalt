@@ -22,11 +22,13 @@ def _enc_path(path) -> str:
 
 
 class _GiveWay:
-    """An encode that may give way: the tokens that may still pass it (`room`), the video groups `done`, and
-    the control lines' epoch when it last gave them up."""
+    """An encode that may give way: what is left of it (`weight`) and what may still pass it (`room`), in tokens, the video
+    groups `done`, whether `weight` is the engine's own count (`counted`), and the control lines' epoch when it last
+    gave them up."""
 
-    def __init__(self, room: int):
-        self.room, self.done, self.epoch = room, 0, None
+    def __init__(self, weight: int):
+        self.weight = self.room = weight
+        self.done, self.counted, self.epoch = 0, False, None
 
 
 class WakeEvent(threading.Event):
@@ -426,7 +428,8 @@ class EngineControl:
             return out
 
     ENC_TIMEOUT_S = 300.0
-    # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass.
+    # What an encode weighs in the line for the control lines, in tokens to read, where the engine does not say (ENCSIZE,
+    # ENC LEFT): requests under half of it pass.
     IMAGE_WEIGHT = 2048     # each picture still to encode
     VIDEO_WEIGHT = 32768
 
@@ -436,21 +439,37 @@ class EngineControl:
         images for much shorter requests that wait; without them the caller holds the service FIFO.
         ValueError carries the engine's refusal."""
         got: list[str] = []
-        way = _GiveWay(len(jobs) * self.IMAGE_WEIGHT)
+        weights = self._weights(" ".join(_enc_path(img) for img, _ in jobs), len(jobs), self.IMAGE_WEIGHT)
+        way = _GiveWay(sum(weights))
         while len(got) < len(jobs):
             left = jobs[len(got):]
             fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in left)
             word = "ENCM" if register else "ENC"
-            got += self._encode(f"{word} {fields}", len(left), "image", timeout, len(left) * self.IMAGE_WEIGHT, way)
+            way.weight = sum(weights[len(got):])
+            got += self._encode(f"{word} {fields}", len(left), "image", timeout, way.weight, way)
         return got
+
+    def _weights(self, media: str, count: int, unknown: int) -> list[int]:
+        """The prompt tokens each picture or the video of an encode makes, asked before it takes its place in the line
+        (ENCSIZE); `unknown` for one the engine cannot tell."""
+        tokens = []
+        if count and self.batch > 1 and (self.info or {}).get("encode_yields") == 1:
+            try:
+                line, _ = self._prompt_exchange(f"ENCSIZE {media}\n")
+                tokens = [int(n) for n in line.split()[1:]]
+            except (EngineDied, ValueError):            # _encode says what became of the engine
+                pass
+        if len(tokens) != count:
+            tokens = [0] * count
+        return [n or unknown for n in tokens]
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
         command = f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip()
-        way = _GiveWay(self.VIDEO_WEIGHT)
+        way = _GiveWay(self._weights(command, 1, self.VIDEO_WEIGHT)[0])
         while not (got := self._encode(command + (f" from={way.done}" if way.done else ""), 1, "video", timeout,
-                                       self.VIDEO_WEIGHT, way)):
+                                       way.weight, way)):
             pass
         return got[0]
 
@@ -517,6 +536,12 @@ class EngineControl:
                 elif time.monotonic() > deadline:
                     self._retire(f"the {what} command timed out")
                     raise EngineDied(f"the engine did not answer the {what} command")
+                elif line.startswith("ENC LEFT "):
+                    weight = int(line.split()[2])
+                    if not way.counted:
+                        way.room += weight - way.weight
+                        way.counted = True
+                    way.weight = weight
             return got
         finally:
             if have_ctl:
