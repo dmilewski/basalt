@@ -15,6 +15,7 @@ pays no indirect call. `Flow::next` returns to command dispatch; `Flow::error` e
 | Prompt limits | `request_image.cpp` |
 | Which source holds the prompt's start, and the model's own pieces for the same bytes | `request_restore.cpp`, `prefix_anchor.hpp` |
 | Prompts held by handle and what each slot holds of them | `prompt_handles.cpp` |
+| What pictures and videos weigh in the waiting line | `media_size.cpp` |
 | Sampling setup, turn and root parts | `request_prefill.cpp` |
 | The window's order | `decode_loop.hpp`, `reply_rows.hpp` |
 | The batch slots' rounds: windows, shared rows, groups, accept, drafts | `batch_round.cpp`, `batch_plan.hpp` |
@@ -192,6 +193,12 @@ A request's pictures go to the engine in commands of up to 64 pictures and 32 me
 Each command has the time limit of 300 s for itself. Before each one the server adds up the tokens of the pictures it knows.
 Once they alone are more than the context, it refuses the request without encoding the others.
 `/v1/messages/count_tokens` encodes them all.
+
+Pictures and videos weigh the prompt tokens they make: the server asks before they take their place in the line (`ENCSIZE`),
+and the engine answers from the files' headers, by the model's `image_tokens` and `video_tokens`. During an encode it says what
+is left of the command (`ENC LEFT <n>`), and the server adds the pictures of the commands to come. A picture it cannot tell
+weighs 2,048 tokens. A video that does not say how many frames it has, as a browser's recording, weighs 32,768 until they are
+decoded.
 
 ### Image embedding handles
 

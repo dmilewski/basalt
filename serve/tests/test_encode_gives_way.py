@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
+from serve.engine.errors import EngineDied
 from serve.engine.process import ProcessEngine
 from serve.engine.process_control import _GiveWay
 from serve.engine.vision import EngineVision
@@ -32,7 +33,7 @@ class GivesWay(unittest.TestCase):
         got, seen = [], []
         th = threading.Thread(target=lambda: got.append(encode()))
         th.start()
-        while not e.sent:
+        while th.is_alive() and (not e.sent or not e.lines.empty()):
             time.sleep(0.005)
         for _ in e._take_control(threading.Event(), weight):
             pass
@@ -75,6 +76,99 @@ class GivesWay(unittest.TestCase):
         got, seen = self.beside(e, 100, lambda: e.encode_video("/v", "/v.o", "fps=2"))
         self.assertEqual((got, seen), ("OK 9 1 1 9 0.5", ["ENCV /v /v.o fps=2", "EYIELD"]))
         self.assertEqual(e.sent[2:], ["ENCV /v /v.o fps=2 from=3"])
+
+    def test_a_video_weighs_what_is_left_of_it(self):
+        for tokens, passes in ((2700, False), (62000, True)):
+            def answer(command, tokens=tokens):
+                if command == "EYIELD":
+                    return ["ENC LEFT 52000", "ENC YIELDED 40"]
+                return ["ENC LEFT 52000", "ENC OK 240 1 1 9 0.5"] if "from=40" in command else [f"ENC LEFT {tokens}"]
+            e = self.engine(answer)
+            end = threading.Timer(3 if passes else 0.4, lambda e=e: e.lines.put("ENC OK 10 1 1 9 0.5"))
+            end.start()
+            self.addCleanup(end.cancel)
+            with self.subTest(tokens=tokens):
+                _, seen = self.beside(e, 20000 if passes else 15000, lambda e=e: e.encode_video("/v", "/v.o"))
+                self.assertEqual(seen, ["ENCV /v /v.o"] + ["EYIELD"] * passes)
+
+    def test_pictures_weigh_the_tokens_the_engine_says(self):
+        # two icons and a large picture, then ten icons: the count alone would say no and yes
+        for sizes, tokens, passes in (([64, 64, 8600], 4000, True), ([64] * 10, 9000, False)):
+            jobs = [(f"/{k}", f"/{k}.o") for k in range(len(sizes))]
+
+            def answer(command, sizes=sizes):
+                if command == "EYIELD":
+                    return ["ENC LEFT 8600", "ENC OK 64 8 8 9", "ENC OK 64 8 8 9", "ENC YIELDED 2"]
+                return ["ENC LEFT 8600", "ENC OK 8600 1 1 9"] if command == "ENC /2 /2.o" else [f"ENC LEFT {sum(sizes)}"]
+            e = self.engine(answer)
+            e._prompt_exchange = lambda line, sizes=sizes: ("ENCSIZE " + " ".join(map(str, sizes)), 0)
+            end = threading.Timer(3 if passes else 0.4, lambda e=e, n=len(jobs): [e.lines.put("ENC OK 64 8 8 9") for _ in range(n)])
+            end.start()
+            self.addCleanup(end.cancel)
+            with self.subTest(sizes=sizes):
+                got, seen = self.beside(e, tokens, lambda e=e, jobs=jobs: e.encode_images(jobs))
+                self.assertEqual((len(got), len(seen)), (len(sizes), 1 + passes))
+                self.assertEqual(e.sent[2:], ["ENC /2 /2.o"] * passes)
+
+    def test_pictures_in_commands_to_come_weigh_too(self):
+        # four pages, a command each: what is left of the first command alone would say no
+        def answer(command):
+            return ["ENC OK 8600 1 1 9"] if command == "EYIELD" else ["ENC LEFT 8600"] + ["ENC OK 8600 1 1 9"] * (command != "ENC /0 /0.o")
+        e = self.engine(answer)
+        e._prompt_exchange = lambda line: ("ENCSIZE " + " ".join(["8600"] * 4), 0)
+        end = threading.Timer(3, lambda: e.lines.put("ENC OK 8600 1 1 9"))
+        end.start()
+        self.addCleanup(end.cancel)
+        got, seen = self.beside(e, 9000, lambda: e.encode_images([(f"/{k}", f"/{k}.o") for k in range(4)], pixels=[e.ENC_PIXELS] * 4))
+        self.assertEqual((got, seen), (["OK 8600 1 1 9"] * 4, ["ENC /0 /0.o", "EYIELD"]))
+
+    def test_of_two_requests_that_wait_the_one_with_fewer_tokens_goes_first(self):
+        sizes = {"i": 64, "a": 16000, "x": 0}                                 # an icon, a large picture, no readable header
+        for first, then, order in (("i" * 10, "a", "ia"), ("aa", "i" * 9, "ia"), ("i" * 10, "x", "ix")):
+            e = self.engine(lambda command: ["ENC OK 5 1 1 9"] * (len(command.split()) // 2))
+            e._prompt_exchange = lambda line: ("ENCSIZE " + " ".join(str(sizes[w[1]]) for w in line.split()[1:]), 0)
+            e.ctl.acquire()                                                 # a read under way
+            threads = []
+            for names in (first, then):
+                threads.append(threading.Thread(target=e.encode_images, args=([(f"/{k}", f"/{k}.o") for k in names],)))
+                threads[-1].start()
+                while len(e.wait_lens) < len(threads):
+                    time.sleep(0.005)
+            e.ctl.release()
+            for th in threads:
+                th.join(10)
+            with self.subTest(first=first, then=then):
+                self.assertEqual("".join(c.split()[1][1] for c in e.sent), order)
+
+    def test_a_short_video_that_waits_goes_before_a_large_picture_and_a_long_one_after_it(self):
+        for tokens, order in ((2700, "va"), (62000, "av"), (0, "av")):        # 0: the file does not say
+            e = self.engine(lambda command: ["ENC OK 5 1 1 9 0.5"])
+            e._prompt_exchange = lambda line, tokens=tokens: (f"ENCSIZE {tokens if 'ENCV' in line else 16000}", 0)
+            e.ctl.acquire()                                                 # a read under way
+            threads = []
+            for encode in (lambda e=e: e.encode_video("/v", "/v.o", "fps=2"), lambda e=e: e.encode_images([("/a", "/a.o")])):
+                threads.append(threading.Thread(target=encode))
+                threads[-1].start()
+                while len(e.wait_lens) < len(threads):
+                    time.sleep(0.005)
+            e.ctl.release()
+            for th in threads:
+                th.join(10)
+            with self.subTest(tokens=tokens):
+                self.assertEqual("".join(c.split()[1][1] for c in e.sent), order)
+
+    def test_a_video_that_gave_way_waits_with_what_is_left_of_it(self):
+        e = self.engine(lambda command: ["ENC LEFT 1000", "ENC YIELDED 236"] if command == "EYIELD" else ["ENC LEFT 62000"])
+        way = _GiveWay(e.VIDEO_WEIGHT)
+        self.beside(e, 100, lambda: e._encode("ENCV /v /v.o", 1, "video", None, way.weight, way))
+        self.assertEqual((way.weight, way.room), (1000, 62000 - e.PASS_MIN))
+
+    def test_the_groups_left_do_not_put_off_the_time_limit(self):
+        e = self.engine(lambda command: [f"ENC LEFT {n}" for n in range(9, 0, -1)])
+        e._retire = lambda why: None
+        with self.assertRaises(EngineDied):
+            e._encode("ENCV /v /v.o", 1, "video", -1.0, e.VIDEO_WEIGHT, _GiveWay(e.VIDEO_WEIGHT))
+        self.assertGreater(e.lines.qsize(), 0)
 
     def test_failed_video_resume_discards_partial_rows_before_retry(self):
         v = EngineVision({})

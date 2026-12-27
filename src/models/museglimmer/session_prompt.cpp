@@ -455,13 +455,8 @@ model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& fi
 }
 
 // A video as MuseGlimmerVideoProcessor reads it: frames sampled at `fps` (at most max_frames, an even count), each resized
-// to the video plan as it is decoded, each pair encoded as one group; a group's time is its first frame's.
-model::Result Session::encode_video(const std::string& path, double fps, int max_frames, int from,
-                                    const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
-                                    model::ImageGrid& grid, std::vector<double>& times) {
-    if (model::Result r = lend_encoder(); !r.ok()) return r;
-    vision::ImageEncoder& enc = m_.encoder();
-    const vision::Geometry& vg = enc.geometry();
+// to the video plan as it is decoded.
+static basalt::vision::VideoOptions video_options(const vision::Geometry& vg, double fps, int max_frames) {
     basalt::vision::VideoOptions vo;
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
@@ -478,6 +473,24 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
         return basalt::vision::Image{r.w, r.h, std::move(r.px)};
     };
     vo.max_held_pixels = 1ll << 30;   // twice what 600 frames of the plan's largest size hold
+    return vo;
+}
+
+int Session::video_tokens(const std::string& path, double fps, int max_frames) const {
+    const vision::Geometry& vg = m_.encoder().geometry();
+    basalt::vision::Size canvas;
+    const int groups = basalt::vision::video_groups(path, video_options(vg, fps, max_frames), canvas);
+    return groups * (canvas.w / vg.video_cell()) * (canvas.h / vg.video_cell());
+}
+
+// Each pair of frames is encoded as one group; a group's time is its first frame's.
+model::Result Session::encode_video(const std::string& path, double fps, int max_frames, int from,
+                                    const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
+                                    model::ImageGrid& grid, std::vector<double>& times) {
+    if (model::Result r = lend_encoder(); !r.ok()) return r;
+    vision::ImageEncoder& enc = m_.encoder();
+    const int cell = enc.geometry().video_cell();
+    const basalt::vision::VideoOptions vo = video_options(enc.geometry(), fps, max_frames);
     std::unique_ptr<HeldVideo> held = std::move(sh_->video);
     if (!held || held->path != path) {
         held = std::make_unique<HeldVideo>();
@@ -502,13 +515,13 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
         if (!held->reading.get()) return {model::Status::Error, "museglimmer: " + held->err};
     }
     const int n = (int) v.indices.size();
+    groups = (n + 1) / 2;
+    grid = {v.canvas.w / cell, v.canvas.h / cell};
     int per = 0;
-    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, from, put, per, err)) {
+    if (!put({}, 0) || !enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, from, put, per, err)) {
         if (next == VideoNext::Pause) sh_->video = std::move(held);
         return {model::Status::Error, "museglimmer: " + err};
     }
-    groups = (n + 1) / 2;
-    grid = {v.canvas.w / cell, v.canvas.h / cell};
     times.clear();
     for (int g = 0; g < groups; ++g) times.push_back((double) v.indices[(size_t) (2 * g)] / (v.fps > 0 ? v.fps : 24.0));
     return {};
