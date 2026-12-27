@@ -18,12 +18,16 @@ static void test_encode_yields(const std::filesystem::path& dir) {
     std::ostringstream video;
     video << "ENCV " << image << ' ' << out(3);
     const uintmax_t record = 5 * sizeof(int32_t) + kEmbd * sizeof(float);
-    h.rt->in_lines = {"EYIELD"};
+    h.rt->in_lines = {"EYIELD"};   // before the first group
+    CHECK(h.rt->enc_command(video.str()));
+    CHECK(std::filesystem::file_size(out(3)) == 0 && h.rt->in_lines.empty());
+    h.sess->on_group = [&](int g) { if (g == 0) h.rt->in_lines.push_back("EYIELD"); };
     CHECK(h.rt->enc_command(video.str()));
     CHECK(std::filesystem::file_size(out(3)) == record);
     CHECK(h.rt->enc_command(video.str() + " from=1"));
     CHECK(std::filesystem::file_size(out(3)) == 3 * record);
-    CHECK(h.sess->video_from == std::vector<int>({0, 1}));
+    CHECK(h.sess->video_from == std::vector<int>({0, 0, 1}));
+    h.sess->on_group = nullptr;
 
     // A resume needs the exact prefix of completed groups. Never publish only the suffix.
     std::ostringstream missing;
