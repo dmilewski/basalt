@@ -176,16 +176,20 @@ struct FakeSession final : basalt::model::ModelSession {
 
     int video_groups = 0;
     std::vector<int> video_from;   // each encode_video call's first group
+    std::function<void(int)> on_group;
     bool reads_video() const override { return video_groups > 0; }
     basalt::model::Result encode_video(const std::string&, double, int, int from,
                                        const std::function<VideoNext(const std::vector<float>&, int)>& group, int& groups,
                                        basalt::model::ImageGrid& grid, std::vector<double>& times) override {
         video_from.push_back(from);
-        for (int g = from; g < video_groups; ++g)
-            if (group(std::vector<float>(kEmbd, (float) g), 1) != VideoNext::Go && g + 1 < video_groups)
-                return {basalt::model::Status::Error, "stopped"};
         groups = video_groups;
         grid = {1, 1};
+        if (group({}, 0) != VideoNext::Go) return {basalt::model::Status::Error, "stopped"};
+        for (int g = from; g < video_groups; ++g) {
+            if (on_group) on_group(g);
+            if (group(std::vector<float>(kEmbd, (float) g), 1) != VideoNext::Go && g + 1 < video_groups)
+                return {basalt::model::Status::Error, "stopped"};
+        }
         times.assign((size_t) groups, 0.0);
         return {};
     }
@@ -951,12 +955,15 @@ int main() {
         std::ostringstream video;
         video << "ENCV " << image << ' ' << out(3);
         const uintmax_t record = 5 * sizeof(int32_t) + kEmbd * sizeof(float);
-        h.rt->in_lines = {"EYIELD"};
+        h.rt->in_lines = {"EYIELD"};   // before the first group
+        CHECK(h.rt->enc_command(video.str()));
+        CHECK(std::filesystem::file_size(out(3)) == 0 && h.rt->in_lines.empty());
+        h.sess->on_group = [&](int g) { if (g == 0) h.rt->in_lines.push_back("EYIELD"); };
         CHECK(h.rt->enc_command(video.str()));
         CHECK(std::filesystem::file_size(out(3)) == record);
         CHECK(h.rt->enc_command(video.str() + " from=1"));
         CHECK(std::filesystem::file_size(out(3)) == 3 * record);
-        CHECK(h.sess->video_from == std::vector<int>({0, 1}));
+        CHECK(h.sess->video_from == std::vector<int>({0, 0, 1}));
     }
 
     if (g_fail) {
