@@ -638,6 +638,9 @@ public:
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid);
+    /// The rows encode_image gives a w x h picture, from its size alone; 0: not known. What an encode that gives way
+    /// (encode_turns) weighs beside the requests that wait.
+    virtual int image_tokens(int w, int h) const { (void) w; (void) h; return 0; }
     /// Two independent pictures from one request. Implementations may encode them concurrently, but must leave `first`
     /// and `second` in request order. NotImplemented means neither picture was started and the caller may encode serially.
     virtual Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
@@ -662,12 +665,18 @@ public:
     /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
     /// group's `n` rows and says how to go on; `groups`, `grid` and `times` (each group's time in seconds, as the model's
     /// prompt writes it) describe the whole video. After Pause the next call of the same file goes on from group `from`, so the
-    /// model keeps the frames; after Stop (the writer's error) it does not. `group({}, 0)` asks while the file is read.
+    /// model keeps the frames; after Stop (the writer's error) it does not. `group({}, 0)` asks while the file is read, and
+    /// once more, with `groups` and `grid` set, before the encoder starts.
     enum class VideoNext { Go, Pause, Stop };
     virtual Result encode_video(const std::string& path, double fps, int max_frames, int from,
                                 const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                 ImageGrid& grid, std::vector<double>& times);
     virtual bool reads_video() const { return false; }
+    /// The rows encode_video would make of all of that video, without decoding it; 0: not known. As image_tokens.
+    virtual int video_tokens(const std::string& path, double fps, int max_frames) const {
+        (void) path; (void) fps; (void) max_frames;
+        return 0;
+    }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };

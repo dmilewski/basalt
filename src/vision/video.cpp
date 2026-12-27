@@ -618,6 +618,46 @@ struct Held {
     ~Held() { if (f != nullptr) F.av_frame_free(&f); }
 };
 
+// What an open file says of its video before a frame is decoded.
+struct StreamFacts {
+    ff::AVRational tb;
+    int w = 0, h = 0;      // the stored frames' size
+    bool rated = false;    // the file names a frame rate
+    double fps = 0, seconds = 0;
+    double finest = 0;     // FFmpeg's r_frame_rate: every frame's time fits it
+    double length = 0;     // the stream's, else the container's, in seconds; 0: neither says
+    int64_t duration = 0;  // the stream's own, in `tb`, as stored
+    int64_t nb_frames = 0; // the container's count, 0: none
+    int64_t total = 0;     // 0: neither the container nor the length gives a count
+};
+
+StreamFacts stream_facts(const Reader& rd) {
+    const ff::AbiRow& a = rd.F.abi;
+    StreamFacts s;
+    s.tb = ff::field<ff::AVRational>(rd.st, a.st_time_base);
+    const ff::AVCodecParameters* par = ff::field<ff::AVCodecParameters*>(rd.st, a.st_codecpar);
+    s.w = ff::field<int>(par, a.par_width);
+    s.h = ff::field<int>(par, a.par_height);
+    const int64_t nb_frames = s.nb_frames = ff::field<int64_t>(rd.st, a.st_nb_frames);
+    const int64_t sdur = s.duration = ff::field<int64_t>(rd.st, a.st_duration), fdur = ff::field<int64_t>(rd.fmt, a.fmt_duration);
+    const double avg = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_avg_frame_rate));
+    const double rfr = s.finest = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_r_frame_rate));
+    const double length = s.length = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(s.tb)
+                                   : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase : 0.0;
+    // A browser's recording names no frame rate: FFmpeg then gives none, or the time base's one frame a tick. Neither
+    // says how many frames there are, so they are counted and the rate is measured.
+    s.rated = avg > 0 && (nb_frames > 0 || avg * ff::q2d(s.tb) < 1.0);
+    s.fps = s.rated ? avg : nb_frames > 0 && length > 0 ? (double) nb_frames / length : rfr > 0 ? rfr : 24.0;
+    s.seconds = length > 0 ? length : nb_frames > 0 ? (double) nb_frames / s.fps : 0.0;
+    s.total = nb_frames > 0 ? nb_frames : s.seconds > 0 && s.rated ? (int64_t) std::llround(s.seconds * s.fps) : 0;
+    return s;
+}
+
+// Fewer frames than samples, at two a second or fewer: a clip asked for at more than its own rate is no slide show.
+bool slow_clip(int64_t total, double fps, double seconds, const VideoOptions& o) {
+    return total < std::min<int64_t>((int64_t) (std::max(seconds, (double) total / fps) * std::min(o.fps, 2.0)), o.max_frames);
+}
+
 bool read_video_once(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
     const auto t_start = std::chrono::steady_clock::now();
     std::string why;
@@ -626,9 +666,9 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const ff::AbiRow& a = F->abi;
     Reader rd(*F);
     if (!rd.open(path, err, o.gpu, o.cuda_context, o.gpu_spare)) return false;
-    const ff::AVRational tb = ff::field<ff::AVRational>(rd.st, a.st_time_base);
-    const ff::AVCodecParameters* par = ff::field<ff::AVCodecParameters*>(rd.st, a.st_codecpar);
-    const int pw = ff::field<int>(par, a.par_width), ph = ff::field<int>(par, a.par_height);
+    const StreamFacts facts = stream_facts(rd);
+    const ff::AVRational tb = facts.tb;
+    const int pw = facts.w, ph = facts.h;
     auto frame_over_limit = [&](int w, int h) {
         if (w > 0 && h > 0 && (int64_t) w * h > o.max_frame_pixels) {
             err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + "; the limit is " +
@@ -638,17 +678,10 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         return false;
     };
     if (frame_over_limit(pw, ph)) return false;
-    const int64_t nb_frames = ff::field<int64_t>(rd.st, a.st_nb_frames);
-    const int64_t sdur = ff::field<int64_t>(rd.st, a.st_duration), fdur = ff::field<int64_t>(rd.fmt, a.fmt_duration);
-    const double avg = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_avg_frame_rate));
-    const double rfr = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_r_frame_rate));
-    const double length = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(tb)
-                        : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase : 0.0;
-    // A browser's recording names no frame rate: FFmpeg then gives none, or the time base's one frame a tick. Neither
-    // says how many frames there are, so they are counted and the rate is measured.
-    const bool rated = avg > 0 && (nb_frames > 0 || avg * ff::q2d(tb) < 1.0);
-    double fps = rated ? avg : nb_frames > 0 && length > 0 ? (double) nb_frames / length : rfr > 0 ? rfr : 24.0;
-    const double seconds = length > 0 ? length : nb_frames > 0 ? (double) nb_frames / fps : 0.0;
+    const bool rated = facts.rated;
+    double fps = facts.fps;
+    const double seconds = facts.seconds, length = facts.length;
+    const int64_t sdur = facts.duration, nb_frames = facts.nb_frames;
     const auto too_long = [&](double s) {
         if (s <= o.max_seconds) return false;
         std::ostringstream msg;
@@ -658,7 +691,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         return true;
     };
     if (too_long(seconds)) return false;
-    int64_t total = nb_frames > 0 ? nb_frames : seconds > 0 && rated ? (int64_t) std::llround(seconds * fps) : 0;
+    int64_t total = facts.total;
     const double tick = ff::q2d(tb);
     int64_t first = ff::kNoPts;
     // The time of the frame `f`, the `i`th, after the first one's; a frame that carries no time counts as evenly spaced.
@@ -667,10 +700,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         if (i == 0) first = pts;
         return first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;
     };
-    // Fewer frames than samples, at two a second or fewer: a clip asked for at more than its own rate is no slide show.
-    const auto slow = [&] {
-        return total < std::min<int64_t>((int64_t) (std::max(seconds, (double) total / fps) * std::min(o.fps, 2.0)), o.max_frames);
-    };
+    const auto slow = [&] { return slow_clip(total, fps, seconds, o); };
     std::vector<Picture> pictures;   // the counted ones
     if (total <= 0 || slow()) {   // neither the container nor the length gives a count, or it is low: decode once to count
         total = 0;
@@ -780,7 +810,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     // spaced. Times are rounded to the time base, so a frame up to half a frame interval late is on time.
     Held shown{*F, F->av_frame_alloc(), {}};   // the frame on screen: the one decoded before the frame in `rd.frm`
     if (shown.f == nullptr) { err = "FFmpeg is out of memory"; return false; }
-    const double late = std::max(0.5 * tick, 0.5 / std::max(out.fps, rfr));
+    const double late = std::max(0.5 * tick, 0.5 / std::max(out.fps, facts.finest));
     const auto slot_time = [&](size_t s) { return (double) out.indices[s] / out.fps; };
     bool on_screen = false, sized = pw <= 0;
     double last = 0;
@@ -816,5 +846,20 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
 }
 
 }  // namespace
+
+int video_groups(const std::string& path, const VideoOptions& o, Size& canvas) {
+    std::string err;
+    const Ffmpeg* F = ffmpeg(err);
+    if (F == nullptr) return 0;
+    Reader rd(*F);
+    if (!rd.open(path, err)) return 0;
+    const StreamFacts s = stream_facts(rd);
+    if (s.w <= 0 || s.h <= 0 || s.total <= 0 || s.total > o.max_source_frames) return 0;
+    // in a slow clip each picture can take a pair of samples of its own (slow_samples)
+    const int n = slow_clip(s.total, s.fps, s.seconds, o) ? (int) std::min<int64_t>(2 * s.total, o.max_frames)
+                : (int) (o.sample ? o.sample(s.total, s.fps) : sample_indices(s.total, s.fps, o)).size();
+    canvas = o.canvas ? o.canvas(s.w, s.h) : fit_video(n, s.w, s.h, o);
+    return (n + 1) / 2;
+}
 
 }  // namespace basalt::vision

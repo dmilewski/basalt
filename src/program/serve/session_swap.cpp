@@ -1,16 +1,15 @@
 // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
 // batch window, and the image encoder's commands.
 #include "err_line.hpp"
+#include "media_size.hpp"
 #include "preempt_policy.hpp"
 #include "session_runtime.hpp"
 #include "basalt/model/image_pair.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <filesystem>
-#include <iomanip>
-#include <sstream>
+#include <numeric>
 
 namespace basalt::program::serve {
 
@@ -365,6 +364,12 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         }
         return asked;
     };
+    // The server weighs an encode that gives way by the prompt tokens still to encode.
+    const auto say_left = [&](int64_t tokens) {
+        if (turns == EncodeTurns::None) return;
+        std::printf("ENC LEFT %lld\n", (long long) tokens);
+        std::fflush(stdout);
+    };
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     using RecordHeader = int32_t[5];
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
@@ -376,12 +381,10 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         std::string vpath, opath;
         basalt::vision::VideoOptions vo;
         const basalt::vision::Geometry geo;
-        vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
         if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
-        else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
+        else if (!video_request(session(), cmd, vpath, opath, vo, fail)) {
         } else if (!session().reads_patches()) {   // the model's own processor
             std::FILE* fo = basalt::platform::open_file_utf8(opath, vo.from > 0 ? "r+b" : "wb");
             const int we = errno;
@@ -408,6 +411,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                     basalt::core::progress_beat();
                     ++groups_done;
                 }
+                if (groups > 0) say_left(group_tokens(groups - groups_done, grid));
                 yielded = gives_way();
                 return yielded ? VideoNext::Pause : VideoNext::Go;
             };
@@ -450,32 +454,18 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             }
         }
     } else {
-        std::istringstream in(cmd);
-        std::string word;
-        in >> word;
         std::vector<std::string> words;
-        constexpr const char* usage = "expected: ENC <image> <out> ...";
-        for (;;) {
-            in >> std::ws;
-            if (in.eof()) break;
-            if (!(in >> std::quoted(word)) || word.empty()) { fail = usage; break; }
-            const int next = in.peek();
-            if (next != std::char_traits<char>::eof() && !std::isspace(static_cast<unsigned char>(next))) {
-                fail = usage;
-                break;
-            }
-            words.push_back(word);
+        if (!command_words(cmd, words) || words.size() % 2 != 0) fail = "expected: ENC <image> <out> ...";
+        const auto read_image = [&](size_t i, std::vector<uint8_t>& bytes) { return read_file(words[i], bytes); };
+        std::vector<int> tokens;   // each picture's; none when one is not known
+        for (size_t i = 0; turns != EncodeTurns::None && fail.empty() && i < words.size(); i += 2) {
+            tokens.push_back(picture_tokens(session(), words[i]));
+            if (tokens.back() <= 0) { tokens.clear(); break; }
         }
-        if (words.empty() || words.size() % 2 != 0) fail = usage;
-        const auto read_image = [&](size_t i, std::vector<uint8_t>& bytes) {
-            if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
-                uint8_t buf[16384];
-                for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
-                    bytes.insert(bytes.end(), buf, buf + got);
-                std::fclose(fi);
-            }
-            return !bytes.empty();
+        const auto say_pictures_left = [&] {
+            if (!tokens.empty()) say_left(std::accumulate(tokens.begin() + (ptrdiff_t) replies.size(), tokens.end(), (int64_t) 0));
         };
+        say_pictures_left();
         const auto finish_image = [&](size_t i, basalt::model::ImageEncoding image, Clock::time_point start) {
             basalt::core::progress_beat();   // pictures encoded together come back one by one
             // A serial image uses its original start. A concurrent image already carries its own encode time.
@@ -504,6 +494,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             replies.push_back("ENC OK " + std::to_string(image.n_rows) + " " + std::to_string(image.grid.nx) + " " +
                               std::to_string(image.grid.ny) + " " + std::to_string(elapsed()) + fit +
                               (handle.empty() ? "" : " media=" + handle));
+            say_pictures_left();
         };
         for (size_t i = 0; i + 1 < words.size() && fail.empty() && !(yielded = i > 0 && gives_way()) && before_picture();) {
             basalt::core::progress_beat();

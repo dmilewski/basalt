@@ -480,6 +480,9 @@ public:
     void take_prompt_ids(const std::string& line);
     /// PHEAD <handle> <other,...>: exact starts shared by immutable held prompts, answered by the input thread.
     void prompt_heads(const std::string& line);
+    /// ENCSIZE <image> ..., or ENCSIZE and an ENCV command: the prompt tokens each picture or the video makes (0: not known),
+    /// answered by the input thread.
+    void media_sizes(const std::string& line);
     /// Long starts shared by held prompts, considered before the request reads past their boundaries.
     std::vector<int64_t> shared_prompt_cuts(const std::vector<int32_t>& ids);
     /// Whether concurrent prompts may add mid-prompt checkpoints at shared prefix boundaries.
