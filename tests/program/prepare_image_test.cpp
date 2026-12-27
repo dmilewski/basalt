@@ -177,16 +177,20 @@ struct FakeSession final : basalt::model::ModelSession {
 
     int video_groups = 0;
     std::vector<int> video_from;   // each encode_video call's first group
+    std::function<void(int)> on_group;
     bool reads_video() const override { return video_groups > 0; }
     basalt::model::Result encode_video(const std::string&, double, int, int from,
                                        const std::function<VideoNext(const std::vector<float>&, int)>& group, int& groups,
                                        basalt::model::ImageGrid& grid, std::vector<double>& times) override {
         video_from.push_back(from);
-        for (int g = from; g < video_groups; ++g)
-            if (group(std::vector<float>(kEmbd, (float) g), 1) != VideoNext::Go && g + 1 < video_groups)
-                return {basalt::model::Status::Error, "stopped"};
         groups = video_groups;
         grid = {1, 1};
+        if (group({}, 0) != VideoNext::Go) return {basalt::model::Status::Error, "stopped"};
+        for (int g = from; g < video_groups; ++g) {
+            if (on_group) on_group(g);
+            if (group(std::vector<float>(kEmbd, (float) g), 1) != VideoNext::Go && g + 1 < video_groups)
+                return {basalt::model::Status::Error, "stopped"};
+        }
         times.assign((size_t) groups, 0.0);
         return {};
     }
