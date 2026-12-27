@@ -1,6 +1,7 @@
 #pragma once
 // Streaming BF16 index scores, adapted from the NInfer scorer (Apache-2.0, see THIRD_PARTY_LICENSES).
 // A sample sets a gate, never a final selection. Underfilled or overflowing rows replay all blocks.
+#undef small   // a macro of the Windows SDK, which a CCCL header may bring in
 namespace basalt::kernels::qsa_stream {
 constexpr int W=2051, MaxB=32768, LD=1280, MaxQ=256;
 constexpr int Bins=2048, Base=122*128, Limit=128;
