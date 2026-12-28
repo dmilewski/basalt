@@ -47,7 +47,7 @@ struct PromptPath::Carve {
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                        size_t min_stage_bytes, bool has_stq_drafter, bool drafter_blas) {
+                        size_t min_stage_bytes, bool has_stq_drafter, bool drafter_blas, bool split) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     const bool need_stq_draft = use_draft && has_stq_drafter;
@@ -67,6 +67,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
+    tap_pool_ = attn_pool_bytes;
     ad_z_ = g.adapter_rank > 0 ? c.take<float>(bk::adapter::scratch_floats(bk::adapter::kMaxDests, (int64_t) C, g.adapter_rank)) : nullptr;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
@@ -97,7 +98,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.spare = reinterpret_cast<uint8_t*>(mlp_), stq_.spare_bytes = plane * sizeof(float);   // written after the attention
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
-            stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+            // The MLP's output is written after its last gate and up strip, and nothing before the MLP is left in it.
+            const size_t strips = 2u * C * (size_t) StqPromptScratch::kStripRows;
+            stq_.u_gu = strips <= plane ? mlp_ : c.take<float>(strips);
         } else if (!has_stq && hi_in_one <= qp_bytes) {
             // Drafter-only STQ prompt calls (fc, k, v) run single-matrix stq_prompt_gemm after attention (qp_+qg_+att_ all dead).
             stq_ = StqPromptScratch{};
@@ -122,15 +125,24 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
             zero_ = c.take<float>(1);
         }
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        // The taps and the commit run at a layer's end, where the attention's rows are dead: an STQ drafter's products work in the
+        // front of them (stq_product) and find their input at the end. A split's first card may have the next chunk there by then.
+        const size_t act = (C * E * sizeof(uint16_t) + 255) & ~(size_t) 255;
+        if (has_stq && has_stq_drafter && !drafter_blas && !split && 2 * act < tap_pool_) {
+            tap_pool_ = (tap_pool_ - act) & ~(size_t) 255;
+            dact_ = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + tap_pool_) : nullptr;
+        } else {
+            dact_ = c.take<uint16_t>(C * E);
+        }
     }
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                           size_t min_stage_bytes, bool has_stq_drafter, bool drafter_blas) {
+                           size_t min_stage_bytes, bool has_stq_drafter, bool drafter_blas, bool split) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes, has_stq_drafter, drafter_blas);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes, has_stq_drafter, drafter_blas, split);
     return c.at;
 }
 
@@ -280,7 +292,8 @@ bool PromptPath::unpark(std::string& err) {
         (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, has_stq_drafter, drafter_blas);
+    const bool split = m_->cut().split();
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, has_stq_drafter, drafter_blas, split);
     const cudaError_t rc = cudaMalloc(&base_, c.at);
     if (rc != cudaSuccess) {
         cudaGetLastError();
@@ -299,7 +312,7 @@ bool PromptPath::unpark(std::string& err) {
         }
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, has_stq_drafter, drafter_blas);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, has_stq_drafter, drafter_blas, split);
     base_bytes_ = c.at;
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
@@ -392,7 +405,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
 void PromptPath::stq_product(const StqMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st, bool x_bf16) {
     bk::PdlScope pdl(true, true);
     StqPromptScratch lsc = stq_;
-    lsc.attn_pool_bytes = lsc.mlp_pool_bytes;   // qp_ + qg_ + att_ are all dead during tap / draft_commit
+    lsc.attn_pool_bytes = lsc.mlp_pool_bytes = tap_pool_;   // qp_ + qg_ + att_ are all dead during tap / draft_commit
     lsc.spare = nullptr;
     lsc.spare_bytes = 0;
     stq_prompt_gemm(dense_of(w), act, x_bf16, y, ld, rows, lsc, st);
