@@ -45,19 +45,31 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
-        err = "out of device memory loading " + name;
-        return nullptr;
-    }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
-    it.device = device_;
+    void* p = nullptr;
+    // --ple-io ram: the selector's codebooks in page-locked RAM beside the token embedding, read by the card where they lie
+    // (a few rows a draft)
+    if (flags_.ple_io == "ram" && !cut_.split() && (name == "dflash.selector.pred" || name == "dflash.selector.succ")) {
+        void* h = nullptr;
+        if (cudaHostAlloc(&h, t->bytes, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer(&p, h, 0) != cudaSuccess) {
+            err = "out of page-locked RAM loading " + name;
+            return nullptr;
+        }
+        host_bufs_.push_back(h);
+        it.host = static_cast<uint8_t*>(h);
+        host_embedding_bytes_ += t->bytes;
+    } else if ((p = device_buf(t->bytes))) {
+        it.dev = p;
+        it.device = device_;
+        weight_bytes_ += t->bytes;
+    } else {
+        err = "out of device memory loading " + name;
+        return nullptr;
+    }
     reads.add(it);
-    weight_bytes_ += t->bytes;
     return static_cast<const uint16_t*>(p);
 }
 
