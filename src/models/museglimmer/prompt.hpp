@@ -116,6 +116,7 @@ private:
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                 size_t min_stage_bytes = 0, bool split = false, bool has_stq_drafter = false, bool drafter_blas = true);
+    size_t tap_pool_ = 0;   ///< the attention's rows an STQ drafter's products may use at a layer's end
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
