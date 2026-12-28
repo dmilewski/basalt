@@ -112,6 +112,17 @@ __device__ __forceinline__ void cp_async_ca_8(void* smem_ptr, const void* glob_p
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(glob_ptr));
 }
 
+// A pass reads a weight once: its line is the first to leave L2, so that the activations stay.
+__device__ __forceinline__ uint64_t weight_l2_policy() {
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+    return pol;
+}
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr, uint64_t pol) {
+    const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(glob_ptr), "l"(pol));
+}
+
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 
 template<int N_WAIT>
