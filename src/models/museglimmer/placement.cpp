@@ -224,7 +224,7 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
         const TensorRef* te = pack.find("token_embd.weight");
         if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
     }
-    if (draft && pack.geo.draft.layers > 0 && is_tight()) out.try_map_draft_selectors(pack, host_pinnable);
+    if (draft && pack.geo.draft.layers > 0 && (is_tight() || host_asked)) out.try_map_draft_selectors(pack, host_pinnable);
     return out;
 }
 

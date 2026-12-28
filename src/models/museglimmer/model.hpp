@@ -215,7 +215,7 @@ inline bool allow_selector_offload(const model::LoadRequest& req) {
 
 /// Pure single-card embedding placement decision from precomputed byte budgets (no CUDA calls; CPU-testable).
 /// `host_pinnable`: known page-locked host RAM budget in bytes, or nullopt when unknown.
-/// `host_asked`: --ple-io ram, the embedding goes to RAM on a card with room for it too.
+/// `host_asked`: --ple-io ram, the embedding and the drafter's selector tables go to RAM on a card with room for them too.
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable,
