@@ -73,6 +73,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
+    tap_pool_ = attn_pool_bytes;
     ad_z_ = g.adapter_rank > 0 ? c.take<float>(bk::adapter::scratch_floats(bk::adapter::kMaxDests, (int64_t) C, g.adapter_rank)) : nullptr;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
@@ -132,7 +133,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     if (use_draft) {
         // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
         // card has the next chunk's attention there then, and a later card keeps taps in wb_.
-        // STQ drafter prompt calls read dact_ while using stq_.hi_in at qp_at, so they keep dact_ outside qp_at.
+        // STQ drafter prompt calls read dact_ while using stq_.hi_in at qp_at: with an STQ trunk they work in the front of
+        // those rows (stq_product) and find dact_ at the end, otherwise dact_ stays outside.
         Carve dead{c.base, qp_at};
         Carve& d = !split && !need_stq_draft && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
         if (drafter_blas) {
@@ -140,7 +142,13 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             blas_ws_ = d.take<uint8_t>(kBlasWorkspace);
             zero_ = c.take<float>(1);
         }
-        dact_ = d.take<uint16_t>(C * E);
+        const size_t act = (C * E * sizeof(uint16_t) + 255) & ~(size_t) 255;
+        if (has_stq && need_stq_draft && !drafter_blas && !split && 2 * act < tap_pool_) {
+            tap_pool_ = (tap_pool_ - act) & ~(size_t) 255;
+            dact_ = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + tap_pool_) : nullptr;
+        } else {
+            dact_ = d.take<uint16_t>(C * E);
+        }
         dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -416,6 +424,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
 void PromptPath::stq_product(const StqMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st, bool x_bf16) {
     bk::PdlScope pdl(true, true);
     StqPromptScratch lsc = stq_;
+    lsc.mlp_pool_bytes = std::min(lsc.mlp_pool_bytes, tap_pool_);
     lsc.attn_pool_bytes = lsc.mlp_pool_bytes;   // qp_ + qg_ + att_ are all dead during tap / draft_commit
     lsc.spare = nullptr;
     lsc.spare_bytes = 0;
