@@ -12,6 +12,9 @@ namespace basalt::models::mistral5 {
 
 /// The longest routed read: one chunk of the prompt path.
 inline constexpr int kRoutedRows = 16384;
+/// The shortest routed read that gets experts ahead. In a shorter one a layer waits for few copies of its own, and the ones ahead cost more
+/// than they save.
+inline constexpr int kAheadFrom = 1536;
 /// The pool's rows of a layer that have page-locked room at once. A layer that leaves the pool more takes them in turns.
 inline constexpr int kRoutedPoolRows = 32768;
 
