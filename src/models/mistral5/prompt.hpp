@@ -171,7 +171,7 @@ public:
     /// Whether a layer's experts take longer to arrive than its mixer runs, which reads the same input: a routed read's do. The mixer then goes
     /// first: experts() without an `out` only sends for them, and their products run in cpu_merge(). Their latent rows have to outlast the
     /// mixer (inp_alias_: in a buffer it does not use), and copies from memory that is not page-locked would hold the host.
-    bool mixer_first(int l) const { return routed_ && staging_ && link_free(l) && inp_alias_; }
+    bool mixer_first(int l) const { return routed_ && staging_ && long_enough_ && link_free(l) && inp_alias_; }
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
@@ -349,6 +349,7 @@ private:
     void copy_ahead(int l);
     uint8_t* routed_slot(int k) const { return staging_ + (size_t) k * m_.stage_slot(); }
     RoutedStage routed_stage_;
+    bool long_enough_ = false;                      // the read has kAheadFrom rows
     int off_most_ = 0;                              // the most experts a layer has off the card while the path is open
     int ahead_layer_ = -1;                          // the layer that ahead_ is for: its experts by slot,
     std::vector<int32_t> ahead_, ahead_hit_;        // and the slots of those its rows chose
