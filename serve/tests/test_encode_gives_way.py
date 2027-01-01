@@ -68,6 +68,24 @@ class GivesWay(unittest.TestCase):
         got, seen = self.beside(e, 100, lambda: e.encode_images(jobs, pixels=[e.ENC_PIXELS] * 4))
         self.assertEqual((got, seen), (["OK 5 1 1 9"] * 4, ["ENC /a /a.o", "EYIELD"]))
 
+    def test_pictures_weigh_the_tokens_of_their_size(self):
+        # four pages in a command each, ten icons, pictures of unknown size: what a request that waits may pass
+        for pixels, tokens, passes in (([8 << 20] * 4, 7900, True), ([8 << 20] * 4, 8300, False), ([4096] * 10, 100, False),
+                                       ([0] * 4, 4000, True)):
+            e = self.engine(lambda command: ["ENC OK 5 1 1 9"] if command == "EYIELD" else None)
+            e.ENC_PIXELS = 8 << 20
+            e.info |= {"image_tokens_mp": 1024, "image_tokens_most": 4096}
+            jobs = [(f"/{k}", f"/{k}.o") for k in range(len(pixels))]
+            got = threading.Thread(target=e.encode_images, args=(jobs,), kwargs={"pixels": pixels}, daemon=True)
+            got.start()
+            while not e.sent:
+                time.sleep(0.005)
+            turn = threading.Thread(target=lambda e=e, n=tokens: [None for _ in e._take_control(threading.Event(), n)], daemon=True)
+            turn.start()
+            time.sleep(0.4)
+            with self.subTest(pixels=pixels, tokens=tokens):
+                self.assertEqual("EYIELD" in e.sent, passes)
+
     def test_a_video_goes_on_from_its_next_group(self):
         def answer(command):
             return ["ENC YIELDED 3"] if command == "EYIELD" else ["ENC OK 9 1 1 9 0.5"] if "from=3" in command else None
